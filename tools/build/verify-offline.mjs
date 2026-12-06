@@ -1733,9 +1733,9 @@ await tab.waitForTimeout(50);
 // controls reach its own run and nothing else's.
 
 const screenButtons = await tab.locator(".screen-toggle .panel-btn").count();
-if (screenButtons !== 9) {
+if (screenButtons !== 10) {
   problems.push(
-    `screen toggle has ${screenButtons} buttons, expected 9 (Prognos / Portföljvärde / Jämför scenarier / Mikrosim / När ta ut pensionen? / Hur länge räcker pensionen? / Hur mycket får jag? / Uttagsstrategi / Om Pensionslyft)`,
+    `screen toggle has ${screenButtons} buttons, expected 10 (Prognos / Portföljvärde / Jämför scenarier / Mikrosim / När ta ut pensionen? / Hur länge räcker pensionen? / Hur mycket får jag? / Pensionsbrygga / Uttagsstrategi / Om Pensionslyft)`,
   );
 }
 
@@ -4201,6 +4201,136 @@ await tab.waitForTimeout(100);
 await tab.locator('.screen-toggle .panel-btn[data-screen="single"]').click();
 await tab.waitForTimeout(50);
 
+// ---- Pensionsbrygga ------------------------------------------------------------
+//
+// Stop working at one age, draw the public pension at a later one, live off savings in between.
+// The tab's whole claim is that the model can be made to answer this -- the workbook has no setting
+// for stopping work before claiming -- so the checks below are that claim: nothing from the public
+// pension during the gap, more for life afterwards, and the savings visibly carrying those years.
+
+await tab.locator('.screen-toggle .panel-btn[data-screen="bridge"]').click();
+await tab.waitForSelector('[data-role="bridge-tiles"]');
+await tab.waitForTimeout(250);
+
+const brSetting = async (key) => {
+  const control = tab.locator(`[data-setting="${key}"]`);
+  await control.scrollIntoViewIfNeeded();
+  return control;
+};
+const brFill = async (key, value) => {
+  const control = await brSetting(key);
+  await control.fill(String(value));
+  await control.dispatchEvent("change");
+  await tab.waitForTimeout(250);
+};
+/** One year of the year-by-year table, by its age, for whichever choice is showing. */
+const brYear = async (age) =>
+  tab.locator('[data-role="bridge-years"] tbody tr').evaluateAll((rows, want) => {
+    const row = rows.find((r) => r.children[0].textContent.trim() === String(want));
+    if (!row) return null;
+    const n = (i) => Number((row.children[i].textContent ?? "").replace(/[^\d-]/g, ""));
+    return { publicPension: n(2), occupational: n(3), net: n(6), drawn: n(7) };
+  }, age);
+
+const brTiles = await tab.locator('[data-role="bridge-tiles"] .kpi-card').count();
+const brVerdict = ((await tab.locator(".pa-verdict").textContent()) ?? "").trim();
+console.log(`bridge          : ${brTiles} tiles, "${brVerdict}"`);
+if (brTiles !== 4) problems.push(`the bridge shows ${brTiles} tiles, expected 4`);
+if (!/\d/.test(brVerdict)) problems.push(`the bridge verdict reads "${brVerdict}", expected an amount in it`);
+
+// The defining shape: the gap pays nothing from the public pension, and the years after it pay more
+// than claiming early ever does. The year table shows choice B by default.
+const brGap = await brYear(66);
+const brAfter = await brYear(75);
+console.log(`bridge gap      : 66 allmän ${brGap?.publicPension}, drawn ${brGap?.drawn}; 75 allmän ${brAfter?.publicPension}`);
+if (!brGap || brGap.publicPension !== 0) {
+  problems.push(`choice B pays ${brGap?.publicPension} of public pension at 66, expected nothing during the bridge`);
+}
+if (!brGap || !(brGap.drawn > 0)) {
+  problems.push(`choice B drew ${brGap?.drawn} from the savings at 66, expected the bridge to be paid for`);
+}
+
+await tab.locator('[data-role="bridge-years"]').scrollIntoViewIfNeeded();
+await tab.locator('[data-role="bridge-years"]').evaluate(() => {});
+await tab.locator('.panel-toggle .panel-btn[data-choice="a"]').click();
+await tab.waitForTimeout(250);
+const brEarlyAfter = await brYear(75);
+console.log(`bridge claim    : at 75 A pays ${brEarlyAfter?.publicPension}, B pays ${brAfter?.publicPension}`);
+if (!brAfter || !brEarlyAfter || !(brAfter.publicPension > brEarlyAfter.publicPension * 1.2)) {
+  problems.push(
+    `waiting bought ${brAfter?.publicPension} against ${brEarlyAfter?.publicPension} at 75, expected a clearly higher pension`,
+  );
+}
+await tab.locator('.panel-toggle .panel-btn[data-choice="b"]').click();
+await tab.waitForTimeout(200);
+
+// The occupational pension is the other half of the choice. Drawn from the day work stops it pays
+// for part of the bridge; made to follow the claim instead, the gap years are empty of everything
+// and the savings carry the whole of them. The tab opens on the second, so the first is measured by
+// switching it off -- taking the default as "helping" was this check's own first mistake.
+await (await brSetting("bridgeOccFollows")).uncheck();
+await tab.waitForTimeout(300);
+const brHelping = await brYear(66);
+const brDrawnHelped = brHelping?.drawn ?? 0;
+if (!brHelping || !(brHelping.occupational > 0)) {
+  problems.push(`the occupational pension paid ${brHelping?.occupational} at 66 while drawn from the day work stops, expected it to help`);
+}
+await (await brSetting("bridgeOccFollows")).check();
+await tab.waitForTimeout(300);
+const brFollowing = await brYear(66);
+console.log(`bridge tjp      : helping drew ${brDrawnHelped}, following drew ${brFollowing?.drawn} (tjp ${brFollowing?.occupational})`);
+if (!brFollowing || brFollowing.occupational !== 0) {
+  problems.push(`the occupational pension paid ${brFollowing?.occupational} at 66 while set to follow the claim, expected nothing`);
+}
+if (!brFollowing || !(brFollowing.drawn > brDrawnHelped)) {
+  problems.push(`the savings carried ${brFollowing?.drawn} rather than more than ${brDrawnHelped} once the occupational pension waited too`);
+}
+
+// Claiming later still has to pay more, through the control rather than the defaults.
+const brBefore = (await brYear(80))?.publicPension ?? 0;
+await brFill("bridgeLate", 72);
+const brLater = (await brYear(80))?.publicPension ?? 0;
+console.log(`bridge later    : claiming at 72 pays ${brLater} at 80, against ${brBefore} claiming at 70`);
+if (!(brLater > brBefore)) problems.push(`claiming at 72 paid ${brLater} against ${brBefore} at 70, expected more`);
+await brFill("bridgeLate", 70);
+
+// Every view of the figure draws something, and the figures and tables are all there.
+const brViews = await tab.locator('[data-action="bridge-view"] option').count();
+let brPaths = 0;
+for (const value of ["diff", "cumulative", "net", "return", "survival", "capital"]) {
+  await tab.locator('[data-action="bridge-view"]').selectOption(value);
+  await tab.waitForTimeout(220);
+  const drawn = await tab.locator('[data-role="bridge-chart"] svg path').count();
+  if (drawn === 0) problems.push(`the bridge chart's "${value}" view drew no line`);
+  brPaths += drawn;
+}
+const brBars = await tab.locator('[data-role="bridge-sources"] svg rect').count();
+const brLife = await tab.locator('[data-role="bridge-life"] tbody tr').count();
+const brYears = await tab.locator('[data-role="bridge-years"] tbody tr').count();
+console.log(`bridge figures  : ${brViews} views, ${brPaths} line(s) in all, ${brBars} bars, ${brLife} lifespan rows, ${brYears} year rows`);
+if (brViews !== 6) problems.push(`the bridge chart offers ${brViews} views, expected 6`);
+if (brBars < 20) problems.push(`"where the money comes from" drew ${brBars} bars, expected one stack per age`);
+if (brLife < 20 || brYears < 20) problems.push(`the bridge tables hold ${brLife}/${brYears} rows, expected a row per age`);
+
+const brDownloads = await tab.locator('[data-role="bridge-panel"], .pa-panel [data-file]').evaluateAll((nodes) =>
+  nodes.filter((n) => n.dataset.file).map((n) => n.dataset.file),
+);
+console.log(`bridge exports  : ${brDownloads.join(", ") || "(none)"}`);
+if (!brDownloads.includes("pensionsbrygga.csv") || !brDownloads.includes("pensionsbrygga.xlsx")) {
+  problems.push(`the bridge offers ${brDownloads.join(", ")}, expected pensionsbrygga.csv and .xlsx`);
+}
+
+await tab.locator(".langs button", { hasText: "EN" }).click();
+await tab.waitForTimeout(350);
+const brEnTab = ((await tab.locator('.screen-toggle .panel-btn[data-screen="bridge"]').textContent()) ?? "").trim();
+const brEnVerdict = ((await tab.locator(".pa-verdict").textContent()) ?? "").trim();
+console.log(`bridge English  : "${brEnTab}" / "${brEnVerdict}"`);
+if (brEnTab !== "Pension bridge" || /[åäö]/i.test(brEnVerdict)) {
+  problems.push(`the bridge reads "${brEnTab}" / "${brEnVerdict}" in English`);
+}
+await tab.locator(".langs button", { hasText: "SV" }).click();
+await tab.waitForTimeout(300);
+
 // ---- Uttagsstrategi ------------------------------------------------------------
 //
 // One person's withdrawals three ways -- everything for life, everything over a few years, and the
@@ -4558,8 +4688,8 @@ const tabNameEn = ((await tab.locator('.screen-toggle .panel-btn[data-screen="ab
 await tab.locator(".langs button", { hasText: "SV" }).click();
 await tab.waitForTimeout(100);
 console.log(`about           : menu ${tabNamesSv.join(" / ")}; "${aboutSv.head}" / "${aboutEn.head}", ${aboutSv.headings.join("/")}, link ${aboutSv.link}`);
-if (!sameList(tabNamesSv, ["Prognos", "Portföljvärde", "Jämför scenarier", "Mikrosim", "När ta ut pensionen?", "Hur länge räcker pensionen?", "Hur mycket får jag?", "Uttagsstrategi", "Om Pensionslyft"])) {
-  problems.push(`the main menu reads ${tabNamesSv.join(" / ")}, expected Prognos / Portföljvärde / Jämför scenarier / Mikrosim / När ta ut pensionen? / Hur länge räcker pensionen? / Hur mycket får jag? / Uttagsstrategi / Om Pensionslyft`);
+if (!sameList(tabNamesSv, ["Prognos", "Portföljvärde", "Jämför scenarier", "Mikrosim", "När ta ut pensionen?", "Hur länge räcker pensionen?", "Hur mycket får jag?", "Pensionsbrygga", "Uttagsstrategi", "Om Pensionslyft"])) {
+  problems.push(`the main menu reads ${tabNamesSv.join(" / ")}, expected Prognos / Portföljvärde / Jämför scenarier / Mikrosim / När ta ut pensionen? / Hur länge räcker pensionen? / Hur mycket får jag? / Pensionsbrygga / Uttagsstrategi / Om Pensionslyft`);
 }
 if (aboutSv.head !== "Om Pensionslyft" || aboutEn.head !== "About Pensionslyft" || tabNameEn !== "About Pensionslyft") {
   problems.push(`the about page is headed "${aboutSv.head}" / "${aboutEn.head}" and its button reads "${tabNameEn}" in English`);

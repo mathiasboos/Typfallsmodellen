@@ -33,6 +33,7 @@ import type { Lang, LabelName } from "./i18n.js";
 import { renderKpis, retirementAge } from "./kpis.js";
 import { createMikrosimPanel } from "./mikrosim.js";
 import { createPensionAgePanel } from "./pensionAgePanel.js";
+import { createPensionBridgePanel } from "./pensionBridgePanel.js";
 import { createPensionLastsPanel } from "./pensionLastsPanel.js";
 import { createPortfolioPanel } from "./portfolioPanel.js";
 import { createPgbGrid } from "./pgb.js";
@@ -68,7 +69,17 @@ type Mode = "normal" | "advanced";
 
 /** Not a workbook mode -- a second, third, fourth and fifth top-level view
  * alongside the forecast, and the page about the site. */
-type Screen = "single" | "portfolio" | "compare" | "mikrosim" | "retirement" | "lasts" | "amount" | "strategy" | "about";
+type Screen =
+  | "single"
+  | "portfolio"
+  | "compare"
+  | "mikrosim"
+  | "retirement"
+  | "lasts"
+  | "amount"
+  | "bridge"
+  | "strategy"
+  | "about";
 
 const deaths = loadDeathProbabilities();
 
@@ -218,6 +229,11 @@ const pensionAgePanel = createPensionAgePanel(view.lang, () => runInput());
 const pensionLastsPanel = createPensionLastsPanel(view.lang, () => runInput());
 // "Hur mycket får jag?" is the same panel with no budget: what the pension pays a month under each payout period.
 const pensionAmountPanel = createPensionLastsPanel(view.lang, () => runInput(), "amount");
+// "Pensionsbrygga": stop working at one age, draw the public pension at a
+// later one, and live off savings in between -- its own person, like the tabs
+// above. The one question the others leave open, since every one of them has
+// work and the pension starting together.
+const pensionBridgePanel = createPensionBridgePanel(view.lang, () => runInput());
 // "Uttagsstrategi": in which order, when and from which pot -- its own person, like the two tabs above.
 const strategyPanel = createStrategyPanel(view.lang, () => runInput());
 // "Portföljvärde": the pension capital behind Prognos's own run, account by account -- no inputs of its own.
@@ -311,6 +327,7 @@ function screenToggle(): HTMLElement {
     { screen: "retirement", label: (l) => (l === "sv" ? "När ta ut pensionen?" : "When to take out the pension?") },
     { screen: "lasts", label: (l) => (l === "sv" ? "Hur länge räcker pensionen?" : "How long does the pension last?") },
     { screen: "amount", label: (l) => (l === "sv" ? "Hur mycket får jag?" : "How much do I get?") },
+    { screen: "bridge", label: (l) => (l === "sv" ? "Pensionsbrygga" : "Pension bridge") },
     { screen: "strategy", label: (l) => (l === "sv" ? "Uttagsstrategi" : "Withdrawal strategy") },
     { screen: "about", label: (l) => (l === "sv" ? "Om Pensionslyft" : "About Pensionslyft") },
   ];
@@ -383,6 +400,7 @@ function renderHeading(): void {
       pensionAgePanel.relabel(lang);
       pensionLastsPanel.relabel(lang);
       pensionAmountPanel.relabel(lang);
+      pensionBridgePanel.relabel(lang);
       strategyPanel.relabel(lang);
       portfolioPanel.relabel(lang);
       aboutPanel.relabel(lang);
@@ -585,6 +603,12 @@ function render(): void {
   if (screen === "amount") {
     results.append(pensionAmountPanel.element);
     pensionAmountPanel.setContext(context, deaths);
+    return;
+  }
+
+  if (screen === "bridge") {
+    results.append(pensionBridgePanel.element);
+    pensionBridgePanel.setContext(context, deaths);
     return;
   }
 

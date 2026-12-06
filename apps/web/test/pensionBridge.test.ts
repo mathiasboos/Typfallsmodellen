@@ -1,0 +1,217 @@
+import { describe, expect, it } from "vitest";
+
+import { contextFromSettings } from "@typfallsmodellen/engine";
+
+import { loadDeathProbabilities } from "../src/deaths.js";
+import {
+  LIFELONG,
+  OCC_FOLLOWS_CLAIM,
+  SEX,
+  computeBridge,
+  defaultBridgeInput,
+  normaliseBridge,
+  stopWorkingPath,
+  survivalFrom,
+  waitingReturn,
+} from "../src/pensionBridge.js";
+import type { BridgeInput } from "../src/pensionBridge.js";
+
+const deaths = loadDeathProbabilities();
+const shared = contextFromSettings(new Map(), {});
+
+const input = (over: Partial<BridgeInput> = {}): BridgeInput =>
+  normaliseBridge({
+    ...defaultBridgeInput(),
+    born: 1962,
+    startWorkAge: 23,
+    stopAge: 64,
+    earlyAge: 64,
+    lateAge: 70,
+    occFrom: 64,
+    occYears: LIFELONG,
+    savings: 3_500_000,
+    spend: 300_000,
+    ...over,
+  });
+
+const bridgeFor = (over: Partial<BridgeInput> = {}) => computeBridge(input(over), shared, deaths);
+
+describe("the stopped wage path", () => {
+  const baseline = [
+    { age: 14, income: 100_000, wage: 100_000 },
+    { age: 30, income: 300_000, wage: 280_000 },
+    { age: 63, income: 500_000, wage: 480_000 },
+    { age: 64, income: 510_000, wage: 490_000 },
+    { age: 70, income: 520_000, wage: 500_000 },
+  ];
+
+  it("keeps the years worked and zeroes every year from the age work stops", () => {
+    expect(stopWorkingPath(baseline, 64)).toEqual([
+      { age: 30, income: 300_000, wage: 280_000 },
+      { age: 63, income: 500_000, wage: 480_000 },
+      { age: 64, income: 0, wage: 0 },
+      { age: 70, income: 0, wage: 0 },
+    ]);
+  });
+
+  it("drops the ages an own path is never read at", () => {
+    expect(stopWorkingPath(baseline, 64).some((r) => r.age < 15)).toBe(false);
+  });
+});
+
+describe("normaliseBridge", () => {
+  it("puts the ages in the order the question needs", () => {
+    const n = normaliseBridge(input({ stopAge: 66, earlyAge: 62, lateAge: 61 }));
+    expect(n.earlyAge).toBeGreaterThanOrEqual(n.stopAge);
+    expect(n.lateAge).toBeGreaterThan(n.earlyAge);
+  });
+
+  it("never claims before the cohort may", () => {
+    // 1962 may draw from 63; asking for 60 is moved up rather than run.
+    expect(normaliseBridge(input({ born: 1962, stopAge: 60, earlyAge: 60 })).earlyAge).toBeGreaterThan(60);
+  });
+
+  it("keeps work from outlasting the claim, and the lifespan after the bridge", () => {
+    const n = normaliseBridge(input({ startWorkAge: 40, stopAge: 35, lifespan: 50 }));
+    expect(n.startWorkAge).toBeLessThan(n.stopAge);
+    expect(n.lifespan).toBeGreaterThan(n.stopAge);
+  });
+
+  it("leaves the occupational pension following the claim where it is asked to", () => {
+    expect(normaliseBridge(input({ occFrom: OCC_FOLLOWS_CLAIM })).occFrom).toBe(OCC_FOLLOWS_CLAIM);
+  });
+});
+
+describe("the engine behind the bridge", () => {
+  const b = bridgeFor();
+
+  it("pays nothing from the public pension in the gap years", () => {
+    for (const age of [64, 66, 69]) {
+      expect(b.at(b.late, age)?.publicPension, `age ${age}`).toBe(0);
+    }
+    expect(b.at(b.late, 71)?.publicPension ?? 0).toBeGreaterThan(0);
+  });
+
+  it("pays the earlier claim from its own age", () => {
+    expect(b.at(b.early, 65)?.publicPension ?? 0).toBeGreaterThan(0);
+  });
+
+  it("pays the later claim more, for life", () => {
+    const early = b.at(b.early, 75)?.publicPension ?? 0;
+    const late = b.at(b.late, 75)?.publicPension ?? 0;
+    expect(late).toBeGreaterThan(early * 1.2);
+  });
+
+  it("stops earning pension rights when work stops, so claiming later is the only gain", () => {
+    // Working to 70 instead of stopping at 64 must beat stopping at 64 and
+    // claiming at 70 -- six more years of contributions on top of the delay.
+    const stopped = bridgeFor({ stopAge: 64, lateAge: 70 });
+    const worked = bridgeFor({ stopAge: 70, earlyAge: 70, lateAge: 71 });
+    expect(worked.at(worked.early, 75)?.publicPension ?? 0).toBeGreaterThan(
+      stopped.at(stopped.late, 75)?.publicPension ?? 0,
+    );
+  });
+
+  it("lets the occupational pension pay for the bridge, or wait with the claim", () => {
+    const helping = bridgeFor({ occFrom: 64 });
+    const waiting = bridgeFor({ occFrom: OCC_FOLLOWS_CLAIM });
+    expect(helping.at(helping.late, 66)?.occupational ?? 0).toBeGreaterThan(0);
+    expect(waiting.at(waiting.late, 66)?.occupational ?? 0).toBe(0);
+  });
+});
+
+describe("the bridge itself", () => {
+  const b = bridgeFor();
+
+  it("draws the gap years out of the savings in the later claim, and not in the earlier", () => {
+    const late = b.at(b.late, 66);
+    const early = b.at(b.early, 66);
+    expect(late?.drawn ?? 0).toBeGreaterThan(0);
+    // The earlier claim's pensions cover most of the year, so it draws less.
+    expect(early?.drawn ?? 0).toBeLessThan(late?.drawn ?? 0);
+  });
+
+  it("counts what the bridge costs as what it drew before the pension started", () => {
+    const drawn = b.late.rows.filter((r) => r.age < b.late.claimAge).reduce((s, r) => s + r.drawn, 0);
+    expect(b.bridgeCost).toBeCloseTo(drawn, 6);
+  });
+
+  it("leaves the later claim with less capital at first and more in the end", () => {
+    expect(b.at(b.late, 70)!.capital).toBeLessThan(b.at(b.early, 70)!.capital);
+    expect(b.at(b.late, 95)!.capital).toBeGreaterThan(b.at(b.early, 95)!.capital);
+  });
+
+  it("breaks even where the later claim catches up, and not before", () => {
+    expect(b.breakEven).toBeDefined();
+    const at = b.at(b.late, b.breakEven!)!.capital - b.at(b.early, b.breakEven!)!.capital;
+    const before = b.at(b.late, b.breakEven! - 1)!.capital - b.at(b.early, b.breakEven! - 1)!.capital;
+    expect(at).toBeGreaterThanOrEqual(-0.5);
+    expect(before).toBeLessThan(0);
+  });
+
+  it("carries a shortfall rather than clipping it, so two broke choices still differ", () => {
+    const broke = bridgeFor({ savings: 200_000, spend: 600_000 });
+    const last = broke.late.rows[broke.late.rows.length - 1]!;
+    expect(broke.late.runsOut).toBeDefined();
+    expect(last.pot).toBe(0);
+    expect(last.capital).toBeLessThan(0);
+  });
+
+  it("never spends more than the goal, and saves what is over", () => {
+    for (const r of b.early.rows) {
+      expect(r.drawn + r.net - r.surplus + r.shortfall).toBeCloseTo(r.spend, 4);
+    }
+  });
+
+  it("reads the lifespan off the model when none is typed", () => {
+    expect(bridgeFor({ lifespan: 0 }).lifespan).toBe(Math.round(b.modelExpectedLifespan));
+    expect(bridgeFor({ lifespan: 90 }).lifespan).toBe(90);
+  });
+});
+
+describe("the return on waiting", () => {
+  it("is the rate that makes the flows worth nothing today", () => {
+    // Give up 100 a year for two years, then get 110 a year for ten.
+    const flows = [-100, -100, ...Array.from({ length: 10 }, () => 110)];
+    const r = waitingReturn(flows)!;
+    const npv = flows.reduce((s, f, t) => s + f / (1 + r) ** t, 0);
+    expect(Math.abs(npv)).toBeLessThan(1e-6);
+  });
+
+  it("says nothing where waiting never pays at all", () => {
+    expect(waitingReturn([-100, -100, -100])).toBeUndefined();
+  });
+
+  it("rises the longer the person lives", () => {
+    const b = bridgeFor();
+    const at = (age: number) => b.returns[b.late.rows.findIndex((r) => r.age === age)];
+    const early = at(80);
+    const late = at(95);
+    expect(early).toBeDefined();
+    expect(late!).toBeGreaterThan(early!);
+  });
+});
+
+describe("the chance of being alive", () => {
+  const survival = survivalFrom(1962, 64, SEX.both, deaths);
+
+  it("starts at one and only falls", () => {
+    expect(survival(64)).toBe(1);
+    let previous = 1;
+    for (let age = 64; age <= 105; age += 1) {
+      const now = survival(age);
+      expect(now).toBeLessThanOrEqual(previous + 1e-12);
+      expect(now).toBeGreaterThanOrEqual(0);
+      previous = now;
+    }
+  });
+
+  it("gives women the better odds the table does", () => {
+    const women = survivalFrom(1962, 64, SEX.woman, deaths)(90);
+    const men = survivalFrom(1962, 64, SEX.man, deaths)(90);
+    const both = survival(90);
+    expect(women).toBeGreaterThan(men);
+    expect(both).toBeGreaterThan(men);
+    expect(both).toBeLessThan(women);
+  });
+});

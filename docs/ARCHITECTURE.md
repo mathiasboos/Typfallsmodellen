@@ -1767,6 +1767,53 @@ final salary, the riktålder following the birth year, a preset, reset and the i
 three CSV downloads and an Excel one, the theme tokens in both themes, both languages, and the page not
 widening at 375px.
 
+### Pensionsbrygga
+
+`apps/web/src/pensionBridge.ts` (pure), `pensionBridgeChart.ts` (the figures) and
+`pensionBridgePanel.ts` (the tab). Stop working at one age, draw the public pension at a later one,
+and live off savings and the occupational pension in between. The stretch between is the bridge: it
+costs capital and buys a permanently higher public pension, and which way that comes out depends on
+how long the person lives — so the answer is a break-even age and a row per lifespan, as in "När ta
+ut pensionen?", not one number.
+
+**The one thing the model has no setting for is stopping work before claiming.** `wages()` pays a
+salary from `wStart` to the retirement age, and the retirement age *is* when the pension starts, so
+`TypfallInput.retirementAge` alone cannot pull the two apart. `ownIncome` can: `stopWorkingPath`
+takes the wage path the model derives for this person and zeroes it from the age work stops. Pension
+rights then stop accruing that year (PGI reads `income`), the occupational premiums stop with them
+(they read `wage`), and the pension still starts at `retirementAge`, which is the claim age. It is
+the same mechanism `salaryPath.ts`'s Deltid periods use, at nought per cent and open ended. This was
+checked against the engine before a line of the tab was written — stopping at 64 and claiming at
+64/67/70 pays 17 610 / 20 869 / 24 299 kr a month, and the gap years pay nothing at all — because
+the whole tab rests on it. `tjpPar` keeps the occupational pension on an age of its own, so it can
+either help pay for the bridge or wait with the public pension; that is a real choice and the tab
+exposes it.
+
+**Everything else is the engine's, including two things that could easily have been approximated.**
+The pension side is `run()`, once per claim age: income pension and its delningstal, premium
+pension, garantipension, inkomstpensionstillägg, the occupational premiums and capital, and the tax
+on all of it with the förhöjt grundavdrag — which is why waiting shows up as a *rising* net income
+at 68 as well as a higher gross. Beyond that, the yield tax on the bridge pot is
+`AvkastningsskattKFISK`, the workbook's own rule with its statslåneränta series and the 300 000 kr
+allowance, rather than a flat percentage; and the chance of being alive at an age comes from the
+model's own death-probability grid (`DeathProbabilities.at`) rather than a fitted curve. What is
+this tab's own is only the bridge arithmetic on top: a spending goal, what the pot has to cover, and
+the comparison. A year the pot cannot pay is not clipped at zero — the shortfall is carried and
+subtracted from the capital, so two choices that both run out can still be told apart by how badly.
+
+**The grid's sexes are 1 = men, 2 = women**, which is the opposite of the reading that looks natural
+and is invisible when wrong, since either way gives a plausible curve. `calculateDeltal` settles it:
+it weights `lx[age][1]` by the share of newborns who are *boys*
+(`packages/engine/src/pension/mortality.ts`). The first draft had it backwards and a unit test caught
+it. "Alla" blends the two by that same share rather than averaging them, so it is the population the
+model's own sex-neutral delningstal are built from.
+
+The figures reuse the app's validated colour tokens rather than introducing a palette: the two
+choices are `chart.ts`'s own diverging pair for retiring earlier and later (`--fig-pa-m2`/
+`--fig-pa-p2`), which is the same distinction being drawn, and the stacked parts of "varifrån
+pengarna kommer" are the agreement steps (`--fig-ag-*`). The four figures at the top are the
+forecast's own `.kpi-card`s, with each choice's line colour on its top rule.
+
 ### Uttagsstrategi
 
 The eighth entry of the main menu, after "Hur mycket får jag?", on request: *how* to take the pension -- in which
