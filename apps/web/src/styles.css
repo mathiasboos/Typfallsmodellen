@@ -671,6 +671,23 @@ body {
 }
 .pgb-conscription-readout:empty { display: none; }
 
+/* pensionBridgePanel.ts: the two choices' own KPI cards carry the colour of
+   their line in the figure on their top rule (set inline, from the figure's
+   own token), and the one that comes out ahead says so. A filled pill rather
+   than `.pv-badge`'s muted grey: this is the answer to the tab's question, so
+   it should read at a glance beside the amount. */
+.kpi-label .bridge-best {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--banner);
+  color: var(--banner-ink);
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  vertical-align: 1px;
+}
+
 /* savedCases.ts: name the typfall on screen and come back to it later. Its
    own panel above the form, since what it saves is the whole left column --
    the form and everything in Avancerat -- rather than any one field. */
