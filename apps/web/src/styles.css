@@ -688,6 +688,63 @@ body {
   vertical-align: 1px;
 }
 
+/* The form's own two choices: one card each, so the claim age and what it pays
+   a month read as one thing rather than as two more rows of the grid. The top
+   rule carries the same colour the choice has in every figure (set inline from
+   the figure's own token), and the fields inside are the form's ordinary
+   `.field`s -- stacked, since a card is narrower than a grid column. */
+.pa-grid > .bridge-choices {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+.bridge-choice {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+  padding: 12px 14px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--accent);
+  border-radius: var(--radius);
+}
+.bridge-choice .kpi-label { margin: 0; }
+.bridge-choice-tag {
+  margin-left: 6px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-secondary);
+}
+.bridge-choice .field { display: grid; gap: 2px; }
+.bridge-choice .field input { width: 100%; }
+/* An amount the model worked out, not one to type into: it still shows the
+   number the comparison was run on, in the same box the own-values mode types
+   into, so switching between the two does not move the page. */
+.bridge-choice input[readonly] {
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+}
+.pa-grid > .pa-pick { grid-column: 1 / -1; margin: 0; }
+.pa-grid > .bridge-gain { grid-column: 1 / -1; margin: 0; }
+.pa-grid > .bridge-parts { grid-column: 1 / -1; display: grid; gap: 6px; }
+.bridge-parts .pa-note { margin: 0; }
+.bridge-part { display: flex; align-items: center; gap: 8px; }
+.bridge-part input { margin: 0; }
+
+/* A heading inside a panel body: "Så räknas det" is long enough that it reads
+   as sections rather than as one column of notes. Smaller and quieter than the
+   panel's own `h2`, in `.pa-group`'s voice without its rule. */
+.pa-subhead {
+  margin: 14px 0 4px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+}
+.pa-subhead:first-child { margin-top: 0; }
+
 /* savedCases.ts: name the typfall on screen and come back to it later. Its
    own panel above the form, since what it saves is the whole left column --
    the form and everything in Avancerat -- rather than any one field. */

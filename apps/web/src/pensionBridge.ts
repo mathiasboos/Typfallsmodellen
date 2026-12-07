@@ -83,6 +83,34 @@ export const OCC_PAYOUTS: readonly number[] = [LIFELONG, 5, 10, 15, 20];
 export const OCC_FOLLOWS_CLAIM = 0;
 
 /**
+ * The parts of the allmän pension, as the comparison may leave them in or out.
+ *
+ * Four keys, not five: tilläggspension rides with the income pension, because
+ * it is the same right earned under the old rules and the model pays them from
+ * the same claim -- a person who has any cannot take one without the other.
+ *
+ * Leaving a part out is a question about *this comparison* ("what does waiting
+ * do to the income pension alone?"), not a claim that the money does not
+ * exist. It is also how the tab says what it cannot model: the garantipension
+ * and the inkomstpensionstillägg are means-tested on everything else, so
+ * reading the delay's effect on the income pension on its own is sometimes the
+ * honest comparison.
+ */
+export const PART_KEYS = ["ip", "pp", "garp", "ptillagg"] as const;
+export type PartKey = (typeof PART_KEYS)[number];
+export type BridgeParts = Readonly<Record<PartKey, boolean>>;
+export const ALL_PARTS: BridgeParts = { ip: true, pp: true, garp: true, ptillagg: true };
+
+/** Where the allmän pension's amounts come from. */
+export const SOURCES = ["model", "own"] as const;
+export type BridgeSource = (typeof SOURCES)[number];
+
+/** One year's allmän pension, split the way the parts are offered. */
+export function partAmounts(row: MvaluesRow): Readonly<Record<PartKey, number>> {
+  return { ip: row.ip + row.tp, pp: row.pp, garp: row.garp, ptillagg: row.ptillagg };
+}
+
+/**
  * Whose mortality the chance of being alive is read with.
  *
  * 1 and 2 are the grid's own indices, and they are men and women in that
@@ -113,6 +141,7 @@ export const BOUNDS = {
   lifespan: { min: 60, max: 105, step: 1 },
   startWorkAge: { min: 15, max: 40, step: 1 },
   monthlySalary: { min: 0, max: 1_000_000, step: 100 },
+  ownMonthly: { min: 0, max: 500_000, step: 100 },
 } as const;
 
 export interface BridgeInput {
@@ -135,6 +164,14 @@ export interface BridgeInput {
   /** The age the person is gone at; 0 stands for the model's own expected lifespan. */
   readonly lifespan: number;
   readonly monthlySalary: number;
+  /** Where the allmän pension's amounts come from: the model, or typed in. */
+  readonly source: BridgeSource;
+  /** Which parts of the allmän pension the comparison counts. */
+  readonly parts: BridgeParts;
+  /** Own mode: what the allmän pension pays a month before tax in choice A. */
+  readonly ownEarly: number;
+  /** The same for choice B. */
+  readonly ownLate: number;
   readonly scheme: SchemeId;
   readonly married: boolean;
   readonly sex: SexId;
@@ -157,6 +194,10 @@ export function defaultBridgeInput(): BridgeInput {
     spend: 300_000,
     lifespan: 0,
     monthlySalary: base.monthlySalary,
+    source: "model",
+    parts: ALL_PARTS,
+    ownEarly: 0,
+    ownLate: 0,
     scheme: Scheme.Itp1 as SchemeId,
     married: base.married,
     sex: SEX.both,
@@ -195,6 +236,11 @@ export function normaliseBridge(input: BridgeInput): BridgeInput {
     savings: Math.max(0, Math.round(input.savings)),
     spend: Math.max(0, Math.round(input.spend)),
     monthlySalary: clamp(input.monthlySalary, BOUNDS.monthlySalary),
+    ownEarly: clamp(input.ownEarly, BOUNDS.ownMonthly),
+    ownLate: clamp(input.ownLate, BOUNDS.ownMonthly),
+    // Nothing in the comparison is no comparison, so an empty set reads as the
+    // whole pension rather than a flat zero either choice would tie on.
+    parts: PART_KEYS.some((k) => input.parts[k]) ? input.parts : ALL_PARTS,
   };
 }
 
@@ -315,9 +361,19 @@ export interface BridgeChoice {
   readonly runsOut?: number;
   /** What the pensions pay a month, after tax, the first whole year they are all running. */
   readonly settledMonthly: number;
+  /** What the allmän pension pays a month before tax that same year, as the choice counts it. */
+  readonly firstPublicMonthly: number;
+  /** The same, split by part -- every part, whether or not it is in the comparison. */
+  readonly firstParts: Readonly<Record<PartKey, number>>;
 }
 
 const partsOf = (row: MvaluesRow) => row.ip + row.tp + row.pp + row.garp + row.ptillagg;
+
+/** The parts of a year's allmän pension the comparison counts. */
+const selectedParts = (row: MvaluesRow, parts: BridgeParts): number => {
+  const all = partAmounts(row);
+  return PART_KEYS.reduce((sum, key) => sum + (parts[key] ? all[key] : 0), 0);
+};
 
 /**
  * One choice, year by year from the age work stops.
@@ -334,7 +390,12 @@ const partsOf = (row: MvaluesRow) => row.ip + row.tp + row.pp + row.garp + row.p
  * and subtracted from the capital, so two choices that both run out can still
  * be told apart by how badly.
  */
-export function simulate(input: BridgeInput, claim: ClaimRun, toAge: number = LAST_AGE): BridgeChoice {
+export function simulate(
+  input: BridgeInput,
+  claim: ClaimRun,
+  ownYearly = 0,
+  toAge: number = LAST_AGE,
+): BridgeChoice {
   const rows: BridgeYear[] = [];
   const byAge = new Map(claim.rows.map((r) => [r.age, r] as const));
   const growth = 1 + input.realReturn;
@@ -347,12 +408,21 @@ export function simulate(input: BridgeInput, claim: ClaimRun, toAge: number = LA
 
   for (let age = input.stopAge; age <= toAge; age += 1) {
     const row = byAge.get(age);
-    const publicPension = row ? partsOf(row) : 0;
+    // What the model paid, and what this comparison counts instead of it: a
+    // subset of the parts, or the amount typed in. The model's own gross has
+    // the one swapped for the other, and is taxed at the rate the model worked
+    // out for that year -- so with every part in and the model's own amounts
+    // the gross, the tax and the net are the model's, to the krona.
+    const paid = row ? partsOf(row) : 0;
+    const publicPension =
+      input.source === "own" ? (age >= claim.claimAge ? ownYearly : 0) : row ? selectedParts(row, input.parts) : 0;
     const occupational = row?.tjp ?? 0;
     const benefits = row?.bidrag ?? 0;
-    const gross = row?.brutto ?? 0;
-    const net = (row?.netto ?? 0) + benefits;
-    const tax = Math.max(0, gross - (row?.netto ?? 0));
+    const modelGross = row?.brutto ?? 0;
+    const modelTax = Math.max(0, modelGross - (row?.netto ?? 0));
+    const gross = Math.max(0, modelGross - paid + publicPension);
+    const tax = modelGross > 0 ? (modelTax / modelGross) * gross : 0;
+    const net = gross - tax + benefits;
 
     const opening = pot;
     const potTax = AvkastningsskattKFISK(opening, Math.trunc(input.born) + age);
@@ -392,11 +462,16 @@ export function simulate(input: BridgeInput, claim: ClaimRun, toAge: number = LA
   // The first year every part is running: the claim year itself can be a part
   // year in the model, so the one after it is what a monthly figure should read.
   const settled = rows.find((r) => r.age === claim.claimAge + 1) ?? rows[rows.length - 1];
+  const settledRow = byAge.get(settled?.age ?? claim.claimAge + 1);
+  const empty = { ip: 0, pp: 0, garp: 0, ptillagg: 0 } as const;
+  const firstParts = settledRow ? partAmounts(settledRow) : empty;
   return {
     claimAge: claim.claimAge,
     rows,
     ...(runsOut === undefined ? {} : { runsOut }),
     settledMonthly: (settled?.net ?? 0) / 12,
+    firstPublicMonthly: (settled?.publicPension ?? 0) / 12,
+    firstParts: Object.fromEntries(PART_KEYS.map((k) => [k, firstParts[k] / 12])) as Record<PartKey, number>,
   };
 }
 
@@ -476,6 +551,10 @@ export interface Bridge {
   readonly returns: readonly (number | undefined)[];
   /** What the bridge costs out of the pot: drawn before the late claim starts paying. */
   readonly bridgeCost: number;
+  /** How much more a month, before tax, the later claim pays the first year -- a share of the earlier. */
+  readonly monthlyGain?: number;
+  /** The same as a yearly rate over the years waited, which is how a delay is usually quoted. */
+  readonly monthlyGainPerYear?: number;
   readonly at: (choice: BridgeChoice, age: number) => BridgeYear | undefined;
 }
 
@@ -484,8 +563,8 @@ export function compare(
   runs: { early: ClaimRun; late: ClaimRun; modelExpectedLifespan: number },
   deaths: DeathProbabilities,
 ): Bridge {
-  const early = simulate(input, runs.early);
-  const late = simulate(input, runs.late);
+  const early = simulate(input, runs.early, input.ownEarly * 12);
+  const late = simulate(input, runs.late, input.ownLate * 12);
   const lifespan = input.lifespan > 0 ? input.lifespan : Math.round(runs.modelExpectedLifespan);
   const survival = survivalFrom(input.born, input.stopAge, input.sex, deaths);
   const at = (choice: BridgeChoice, age: number) => choice.rows.find((r) => r.age === age);
@@ -519,6 +598,13 @@ export function compare(
     .filter((r) => r.age < input.lateAge)
     .reduce((sum, r) => sum + r.drawn, 0);
 
+  // What waiting buys a month, said twice: as a share of the earlier claim and
+  // as the yearly rate that share works out to over the years waited.
+  const waited = late.claimAge - early.claimAge;
+  const ratio = early.firstPublicMonthly > 0.5 ? late.firstPublicMonthly / early.firstPublicMonthly : undefined;
+  const monthlyGain = ratio === undefined ? undefined : ratio - 1;
+  const monthlyGainPerYear = ratio === undefined || waited <= 0 ? undefined : ratio ** (1 / waited) - 1;
+
   return {
     input,
     early,
@@ -531,6 +617,8 @@ export function compare(
     expected,
     returns,
     bridgeCost,
+    ...(monthlyGain === undefined ? {} : { monthlyGain }),
+    ...(monthlyGainPerYear === undefined ? {} : { monthlyGainPerYear }),
     at,
   };
 }
@@ -543,13 +631,34 @@ export function computeBridge(input: BridgeInput, shared: ModelContext, deaths: 
 
 /** What a set of runs is valid for: everything the engine reads, not the budget or the lifespan. */
 export function bridgeRunsKey(input: BridgeInput): string {
-  const { savings: _s, spend: _b, lifespan: _l, sex: _x, ...rest } = input;
+  const {
+    savings: _s,
+    spend: _b,
+    lifespan: _l,
+    sex: _x,
+    source: _src,
+    parts: _p,
+    ownEarly: _oa,
+    ownLate: _ob,
+    ...rest
+  } = input;
   return JSON.stringify(rest);
 }
 
 // ----------------------------------------------------------------- labels ---
 
 const say = (l: Lang, sv: string, en: string) => (l === "sv" ? sv : en);
+
+const PART_NAMES: Record<PartKey, (l: Lang) => string> = {
+  ip: (l) => say(l, "Inkomstpension", "Income pension"),
+  pp: (l) => say(l, "Premiepension", "Premium pension"),
+  garp: (l) => say(l, "Garantipension", "Guarantee pension"),
+  ptillagg: (l) => say(l, "Inkomstpensionstillägg", "Income pension supplement"),
+};
+
+export function partName(key: PartKey, lang: Lang): string {
+  return PART_NAMES[key](lang);
+}
 
 export function occPayoutName(years: number, lang: Lang): string {
   return years === LIFELONG ? say(lang, "Livsvarigt", "Lifelong") : say(lang, `${years} år`, `${years} years`);
