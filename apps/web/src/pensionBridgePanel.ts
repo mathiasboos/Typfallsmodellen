@@ -84,6 +84,7 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
   let context: ModelContext | undefined;
   let deaths: DeathProbabilities | undefined;
   let view: View = "capital";
+  let sourcesChoice: "a" | "b" = "b";
   let bridge: Bridge | undefined;
   /** The last runs, kept while only the pot, the spending or the lifespan move. */
   let cached: { key: string; bridge: Bridge } | undefined;
@@ -609,9 +610,38 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     return figure;
   }
 
+  /**
+   * The A/B switch a figure or a table carries.
+   *
+   * Two places let you look at one choice at a time -- "Varifrån pengarna
+   * kommer" and "År för år" -- so they share the switch rather than each
+   * building `.panel-toggle` of their own.
+   */
+  function choiceToggle(
+    b: Bridge,
+    l: Lang,
+    current: "a" | "b",
+    action: string,
+    pick: (key: "a" | "b") => void,
+  ): HTMLElement {
+    const toggle = h("div", "panel-toggle");
+    toggle.dataset.action = action;
+    for (const [key, text] of [
+      ["a", nameA(b, l)],
+      ["b", nameB(b, l)],
+    ] as const) {
+      const button = h("button", `panel-btn${current === key ? " active" : ""}`, text);
+      button.type = "button";
+      button.dataset.choice = key;
+      button.addEventListener("click", () => pick(key));
+      toggle.append(button);
+    }
+    return toggle;
+  }
+
   function renderSources(b: Bridge, l: Lang): HTMLElement {
     const list = ages(b);
-    const choice = b.late;
+    const choice = sourcesChoice === "a" ? b.early : b.late;
     const read = (get: (r: BridgeYear) => number) =>
       list.map((age) => {
         const r = b.at(choice, age);
@@ -646,7 +676,16 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
 
     const figure = h("figure", "figure");
     figure.dataset.role = "bridge-sources";
-    figure.append(h("figcaption", undefined, say(l, `Varifrån pengarna kommer — ${nameB(b, l)}`, `Where the money comes from — ${nameB(b, l)}`)));
+    const chosen = sourcesChoice === "a" ? nameA(b, l) : nameB(b, l);
+    figure.append(h("figcaption", undefined, say(l, `Varifrån pengarna kommer — ${chosen}`, `Where the money comes from — ${chosen}`)));
+    const chooser = h("div", "panel-actions");
+    chooser.append(
+      choiceToggle(b, l, sourcesChoice, "bridge-sources-choice", (key) => {
+        sourcesChoice = key;
+        render();
+      }),
+    );
+    figure.append(chooser);
     const { svg, attachHover } = renderBridgeFigure({
       lang: l,
       title: say(l, "Varifrån pengarna kommer", "Where the money comes from"),
@@ -676,8 +715,8 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
         "figure-note",
         say(
           l,
-          "Per år efter skatt, för val B — bryggan syns som åren där sparandet bär hela utgiften. Skatten fördelas på pensionerna efter storlek.",
-          "Per year after tax, for choice B — the bridge is the stretch where the savings carry the whole year. The tax is shared among the pensions by size.",
+          `Per år efter skatt, för ${chosen} — bryggan syns som åren där sparandet bär hela utgiften. Skatten fördelas på pensionerna efter storlek.`,
+          `Per year after tax, for ${chosen} — the bridge is the stretch where the savings carry the whole year. The tax is shared among the pensions by size.`,
         ),
       ),
     );
@@ -780,20 +819,10 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
   }
 
   function renderYearTable(b: Bridge, l: Lang): HTMLElement {
-    const toggle = h("div", "panel-toggle");
-    for (const [key, text] of [
-      ["a", nameA(b, l)],
-      ["b", nameB(b, l)],
-    ] as const) {
-      const button = h("button", `panel-btn${tableChoice === key ? " active" : ""}`, text);
-      button.type = "button";
-      button.dataset.choice = key;
-      button.addEventListener("click", () => {
-        tableChoice = key;
-        render();
-      });
-      toggle.append(button);
-    }
+    const toggle = choiceToggle(b, l, tableChoice, "bridge-year-choice", (key) => {
+      tableChoice = key;
+      render();
+    });
     const box = panel(say(l, "År för år", "Year by year"), [
       toggle,
       csvExportButton(l, "pensionsbrygga.csv", () => yearCsv(b, l)),

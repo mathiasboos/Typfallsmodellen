@@ -4252,7 +4252,7 @@ if (!brGap || !(brGap.drawn > 0)) {
 
 await tab.locator('[data-role="bridge-years"]').scrollIntoViewIfNeeded();
 await tab.locator('[data-role="bridge-years"]').evaluate(() => {});
-await tab.locator('.panel-toggle .panel-btn[data-choice="a"]').click();
+await tab.locator('[data-action="bridge-year-choice"] .panel-btn[data-choice="a"]').click();
 await tab.waitForTimeout(250);
 const brEarlyAfter = await brYear(75);
 console.log(`bridge claim    : at 75 A pays ${brEarlyAfter?.publicPension}, B pays ${brAfter?.publicPension}`);
@@ -4261,7 +4261,7 @@ if (!brAfter || !brEarlyAfter || !(brAfter.publicPension > brEarlyAfter.publicPe
     `waiting bought ${brAfter?.publicPension} against ${brEarlyAfter?.publicPension} at 75, expected a clearly higher pension`,
   );
 }
-await tab.locator('.panel-toggle .panel-btn[data-choice="b"]').click();
+await tab.locator('[data-action="bridge-year-choice"] .panel-btn[data-choice="b"]').click();
 await tab.waitForTimeout(200);
 
 // The occupational pension is the other half of the choice. Drawn from the day work stops it pays
@@ -4305,6 +4305,23 @@ for (const value of ["diff", "cumulative", "net", "return", "survival", "capital
   brPaths += drawn;
 }
 const brBars = await tab.locator('[data-role="bridge-sources"] svg rect').count();
+
+// "Varifran pengarna kommer" is one choice at a time, so it carries its own
+// A/B switch: B is the one it opens on, and A redraws the same figure.
+const brSourceBtns = await tab.locator('[data-action="bridge-sources-choice"] button').count();
+const brCapB = ((await tab.locator('[data-role="bridge-sources"] figcaption').textContent()) ?? "").trim();
+await tab.locator('[data-action="bridge-sources-choice"] button[data-choice="a"]').click();
+await tab.waitForTimeout(260);
+const brCapA = ((await tab.locator('[data-role="bridge-sources"] figcaption').textContent()) ?? "").trim();
+const brBarsA = await tab.locator('[data-role="bridge-sources"] svg rect').count();
+console.log(`bridge sources  : ${brSourceBtns} buttons, "${brCapB}" -> "${brCapA}", ${brBars} -> ${brBarsA} bars`);
+if (brSourceBtns !== 2) problems.push(`"where the money comes from" offers ${brSourceBtns} choices, expected 2`);
+if (!/B: uttag vid \d\d$/.test(brCapB) || !/A: uttag vid \d\d$/.test(brCapA)) {
+  problems.push(`the sources figure reads "${brCapB}" then "${brCapA}", expected B then A`);
+}
+if (brBarsA < 20) problems.push(`choice A's sources figure drew ${brBarsA} bars, expected one stack per age`);
+await tab.locator('[data-action="bridge-sources-choice"] button[data-choice="b"]').click();
+await tab.waitForTimeout(260);
 const brLife = await tab.locator('[data-role="bridge-life"] tbody tr').count();
 const brYears = await tab.locator('[data-role="bridge-years"] tbody tr').count();
 console.log(`bridge figures  : ${brViews} views, ${brPaths} line(s) in all, ${brBars} bars, ${brLife} lifespan rows, ${brYears} year rows`);
