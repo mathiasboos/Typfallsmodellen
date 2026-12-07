@@ -46,6 +46,7 @@ import type {
   BridgeSource,
   BridgeYear,
   ClaimRun,
+  OccSource,
   PartKey,
   SexId,
 } from "./pensionBridge.js";
@@ -391,7 +392,12 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
    */
   const occSourceBox = h("div", "panel-toggle pa-toggle");
   occSourceBox.dataset.action = "bridge-occ-source";
-  const occSourceButtons = SOURCE_TEXT.map((choice) => {
+  const OCC_SOURCE_TEXT: readonly { key: OccSource; text: (l: Lang) => string }[] = [
+    { key: "model", text: (l) => say(l, "Från Typfallsmodellen", "Use Typfallsmodellen") },
+    { key: "capital", text: (l) => say(l, "Eget kapital", "Your own capital") },
+    { key: "own", text: (l) => say(l, "Mata in själv", "Enter them") },
+  ];
+  const occSourceButtons = OCC_SOURCE_TEXT.map((choice) => {
     const button = h("button", "panel-btn");
     button.type = "button";
     button.dataset.source = choice.key;
@@ -406,12 +412,40 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
   nameOccSources(lang);
   grid.append(pick(occSourceBox, (l) => say(l, "Tjänstepensionens belopp", "The occupational pension's amount")));
 
-  function pickOccSource(occSource: BridgeSource): void {
-    if (occSource === "own" && input.occSource === "model" && bridge) {
-      set({ occSource, ownOcc: Math.round(bridge.late.firstOccMonthly) });
-      return;
+  function pickOccSource(occSource: OccSource): void {
+    // Each way starts from what the model worked out, so switching shows the
+    // same pension until a figure is changed.
+    if (bridge && input.occSource !== occSource) {
+      if (occSource === "own") {
+        set({ occSource, ownOcc: Math.round(bridge.late.firstOccMonthly) });
+        return;
+      }
+      if (occSource === "capital") {
+        set({ occSource, occCapital: Math.round(bridge.modelOccCapital) });
+        return;
+      }
     }
     set({ occSource });
+  }
+
+  const occCapitalField = number(input.occCapital, BOUNDS.occCapital, (occCapital) => set({ occCapital }));
+  occCapitalField.element.dataset.setting = "bridgeOccCapital";
+  const occCapitalLabel = field(occCapitalField.element, (l) => ({
+    label: say(l, "Tjänstepensionskapital när du slutar arbeta", "Occupational capital when you stop working"),
+    hint: occCapitalHint(l),
+  }));
+
+  /** What the capital box is: the model's own, or the one being compared with it. */
+  function occCapitalHint(l: Lang): string {
+    if (input.occSource !== "capital") return say(l, "modellens eget", "the model's own");
+    const model = bridge === undefined ? undefined : Math.round(bridge.modelOccCapital);
+    return model === undefined
+      ? say(l, "i referensårets priser", "in the reference year's prices")
+      : say(
+          l,
+          `modellens eget är ${kronor(model, l)} kr; pensionen räknas om i proportion`,
+          `the model's own is ${kronor(model, l)} SEK; the pension is scaled in proportion`,
+        );
   }
 
   const ownOccField = number(input.ownOcc, BOUNDS.ownMonthly, (ownOcc) => set({ ownOcc }));
@@ -424,6 +458,9 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
   /** What the figure in the box is: the model's first whole year, or your own. */
   function ownOccHint(l: Lang): string {
     if (input.occSource === "own") return say(l, "under utbetalningstiden ovan", "over the payout period above");
+    if (input.occSource === "capital") {
+      return say(l, "ur kapitalet du angett, första hela året", "from the capital you gave, the first whole year");
+    }
     return say(l, "modellens egen, första hela året", "the model's own, the first whole year");
   }
 
@@ -558,8 +595,10 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     if (input.occFrom !== OCC_FOLLOWS_CLAIM) occFromField.setValue(input.occFrom);
     occYearsSelect.element.value = String(input.occYears);
     for (const one of occSourceButtons) one.button.classList.toggle("active", one.key === input.occSource);
-    ownOccField.element.readOnly = input.occSource === "model";
+    ownOccField.element.readOnly = input.occSource !== "own";
     if (input.occSource === "own") ownOccField.setValue(input.ownOcc);
+    occCapitalField.element.readOnly = input.occSource !== "capital";
+    if (input.occSource === "capital") occCapitalField.setValue(input.occCapital);
     savingsField.setValue(input.savings);
     spendField.setValue(input.spend);
     lifespanField.setValue(input.lifespan);
@@ -1239,12 +1278,14 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
         ? [
             "Med ”Från Typfallsmodellen” räknas inkomstpension, premiepension, garantipension och inkomstpensionstillägg fram ur din lön med samma motor som Prognos: Pensionsmyndighetens Typfallsmodell, med historiska index, delningstal och arvsvinster. Väljer du ett avtal räknas tjänstepensionens kapital fram på samma sätt. Du väljer vilka delar som ska vara med i jämförelsen.",
             `Garantipension och inkomstpensionstillägg betalas tidigast från riktåldern (${riktalder} år) och prövas mot inkomstpensionen, så de följer inte uttagsåldern på samma sätt som de övriga delarna.`,
-            "Med ”Mata in själv” används i stället de belopp du skriver in, per månad före skatt, från respektive uttagsålder. Beloppet är detsamma varje år i fasta priser. Tjänstepensionen har en egen sådan växling: det du matar in där betalas ut under den tid och från den ålder du valt ovan. Allt annat — skatten, sparandet och livslängden — är fortfarande modellens.",
+            "Med ”Mata in själv” används i stället de belopp du skriver in, per månad före skatt, från respektive uttagsålder. Beloppet är detsamma varje år i fasta priser. Allt annat — skatten, sparandet och livslängden — är fortfarande modellens.",
+            "Tjänstepensionen kan anges på tre sätt: modellens eget belopp, ditt eget kapital, eller beloppet per månad. Ger du ett kapital — det du ser på ditt pensionsbesked, räknat till den ålder du slutar arbeta — skalas modellens egen utbetalning i proportion mot det kapital modellen själv byggt upp till samma år. Det är exakt när pensionen betalas ur ett kapital, alltså i premiebestämda avtal. I förmånsbestämda avtal (ITP 2, äldre KAP-KL och liknande) bestäms pensionen av slutlönen och inte av ett kapital, och då säger ett eget kapitalvärde inte så mycket.",
           ]
         : [
             "With “Use Typfallsmodellen” the income pension, premium pension, guarantee pension and income pension supplement are worked out from your salary with the same engine as the Forecast: the Swedish Pensions Agency's Typfallsmodellen, with historical indices, divisors and inheritance gains. If you pick an agreement, the occupational pension capital is worked out the same way. You choose which parts are in the comparison.",
             `The guarantee pension and the income pension supplement are paid from the target retirement age (${riktalder}) at the earliest and are tested against the income pension, so they do not follow the claim age the way the other parts do.`,
-            "With “Enter them” the amounts you type are used instead, per month before tax, from each claim age. The amount is the same every year in fixed prices. The occupational pension has a switch of its own: what you type there is paid over the period and from the age chosen above. Everything else — the tax, the savings and the lifespan — is still the model's.",
+            "With “Enter them” the amounts you type are used instead, per month before tax, from each claim age. The amount is the same every year in fixed prices. Everything else — the tax, the savings and the lifespan — is still the model's.",
+            "The occupational pension can be given three ways: the model's own amount, your own capital, or the amount per month. Give a capital — the one on your statement, as of the age you stop working — and the model's own payout is scaled in proportion to the capital the model itself built by that year. That is exact where the pension is paid out of a pot, which is to say in defined-contribution agreements. In defined-benefit ones (ITP 2, older KAP-KL and the like) the pension follows the final salary rather than a capital, and a capital of your own says little.",
           ],
     );
 
@@ -1303,8 +1344,10 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
       cardA.ownField.setValue(Math.round(b.early.firstPublicMonthly));
       cardB.ownField.setValue(Math.round(b.late.firstPublicMonthly));
     }
-    if (input.occSource === "model") ownOccField.setValue(Math.round(b.late.firstOccMonthly));
+    if (input.occSource !== "own") ownOccField.setValue(Math.round(b.late.firstOccMonthly));
+    if (input.occSource !== "capital") occCapitalField.setValue(Math.round(b.modelOccCapital));
     ownOccLabel(l);
+    occCapitalLabel(l);
     gainNote.textContent =
       b.monthlyGain === undefined || b.monthlyGainPerYear === undefined
         ? say(
