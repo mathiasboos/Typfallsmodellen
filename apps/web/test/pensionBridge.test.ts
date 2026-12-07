@@ -14,6 +14,8 @@ import {
   computeBridge,
   defaultBridgeInput,
   normaliseBridge,
+  occCapitalAt,
+  runClaims,
   stopWorkingPath,
   survivalFrom,
   waitingReturn,
@@ -350,5 +352,55 @@ describe("an occupational pension of one's own", () => {
 
   it("is the same runs either way", () => {
     expect(bridgeRunsKey(input({ occSource: "own", ownOcc: 10_000 }))).toBe(bridgeRunsKey(input()));
+  });
+});
+
+describe("an occupational capital of one's own", () => {
+  const model = bridgeFor({ occFrom: 64, occYears: LIFELONG });
+  const capital = model.modelOccCapital;
+
+  it("reads the capital the model built by the year work stops", () => {
+    expect(capital).toBeGreaterThan(100_000);
+    // The same pot the portfolio shows, in the units the rest of the tab is in.
+    expect(capital).toBeCloseTo(occCapitalAt(runClaims(input(), shared, deaths).late.result, 64), 6);
+  });
+
+  it("changes nothing while the capital is the model's own", () => {
+    const same = bridgeFor({ occFrom: 64, occYears: LIFELONG, occSource: "capital", occCapital: capital });
+    expect(same.at(same.late, 75)?.occupational).toBeCloseTo(model.at(model.late, 75)!.occupational, 6);
+  });
+
+  it("scales the pension in proportion to the capital", () => {
+    const half = bridgeFor({
+      occFrom: 64,
+      occYears: LIFELONG,
+      occSource: "capital",
+      occCapital: Math.round(capital / 2),
+    });
+    for (const age of [66, 75, 95]) {
+      expect(half.at(half.late, age)!.occupational, `age ${age}`).toBeCloseTo(
+        model.at(model.late, age)!.occupational / 2,
+        -1,
+      );
+    }
+    expect(half.late.firstOccMonthly).toBeCloseTo(model.late.firstOccMonthly / 2, -1);
+  });
+
+  it("pays nothing from an occupational pension of nought", () => {
+    const none = bridgeFor({ occFrom: 64, occSource: "capital", occCapital: 0 });
+    expect(none.at(none.late, 75)?.occupational).toBe(0);
+    expect(none.at(none.late, 75)!.publicPension).toBe(model.at(model.late, 75)!.publicPension);
+  });
+
+  it("leaves the allmän pension and the tax rate where they were", () => {
+    const half = bridgeFor({ occFrom: 64, occSource: "capital", occCapital: Math.round(capital / 2) });
+    const a = model.at(model.late, 75)!;
+    const b = half.at(half.late, 75)!;
+    expect(b.publicPension).toBe(a.publicPension);
+    expect(b.tax / b.gross).toBeCloseTo(a.tax / a.gross, 9);
+  });
+
+  it("is the same runs either way", () => {
+    expect(bridgeRunsKey(input({ occSource: "capital", occCapital: 1_000_000 }))).toBe(bridgeRunsKey(input()));
   });
 });

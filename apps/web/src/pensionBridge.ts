@@ -105,6 +105,19 @@ export const ALL_PARTS: BridgeParts = { ip: true, pp: true, garp: true, ptillagg
 export const SOURCES = ["model", "own"] as const;
 export type BridgeSource = (typeof SOURCES)[number];
 
+/**
+ * The same for the occupational pension, which has a third way: its capital.
+ *
+ * A pension statement gives a capital, not a monthly amount, and what that
+ * capital pays depends on the agreement's own interest and mortality
+ * assumptions -- which are the model's, not this file's. So "capital" is not
+ * arithmetic of its own: the model's own payout is scaled by the capital you
+ * give over the capital the model built for the same date, which is exact
+ * wherever the pension comes out of a pot. See `occScaleFor`.
+ */
+export const OCC_SOURCES = ["model", "capital", "own"] as const;
+export type OccSource = (typeof OCC_SOURCES)[number];
+
 /** One year's allmän pension, split the way the parts are offered. */
 export function partAmounts(row: MvaluesRow): Readonly<Record<PartKey, number>> {
   return { ip: row.ip + row.tp, pp: row.pp, garp: row.garp, ptillagg: row.ptillagg };
@@ -142,6 +155,7 @@ export const BOUNDS = {
   startWorkAge: { min: 15, max: 40, step: 1 },
   monthlySalary: { min: 0, max: 1_000_000, step: 100 },
   ownMonthly: { min: 0, max: 500_000, step: 100 },
+  occCapital: { min: 0, max: 50_000_000, step: 10_000 },
 } as const;
 
 export interface BridgeInput {
@@ -172,8 +186,10 @@ export interface BridgeInput {
   readonly ownEarly: number;
   /** The same for choice B. */
   readonly ownLate: number;
-  /** Where the occupational pension's amount comes from: the model, or typed in. */
-  readonly occSource: BridgeSource;
+  /** Where the occupational pension's amount comes from: the model, a capital, or typed in. */
+  readonly occSource: OccSource;
+  /** Own mode: the occupational capital when work stops, in the reference year's prices. */
+  readonly occCapital: number;
   /** Own mode: what the occupational pension pays a month before tax, over the period chosen. */
   readonly ownOcc: number;
   readonly scheme: SchemeId;
@@ -203,6 +219,7 @@ export function defaultBridgeInput(): BridgeInput {
     ownEarly: 0,
     ownLate: 0,
     occSource: "model",
+    occCapital: 0,
     ownOcc: 0,
     scheme: Scheme.Itp1 as SchemeId,
     married: base.married,
@@ -245,6 +262,7 @@ export function normaliseBridge(input: BridgeInput): BridgeInput {
     ownEarly: clamp(input.ownEarly, BOUNDS.ownMonthly),
     ownLate: clamp(input.ownLate, BOUNDS.ownMonthly),
     ownOcc: clamp(input.ownOcc, BOUNDS.ownMonthly),
+    occCapital: clamp(input.occCapital, BOUNDS.occCapital),
     // Nothing in the comparison is no comparison, so an empty set reads as the
     // whole pension rather than a flat zero either choice would tie on.
     parts: PART_KEYS.some((k) => input.parts[k]) ? input.parts : ALL_PARTS,
@@ -379,6 +397,33 @@ export interface BridgeChoice {
 const partsOf = (row: MvaluesRow) => row.ip + row.tp + row.pp + row.garp + row.ptillagg;
 
 /**
+ * The occupational capital the model has built by the end of an age's year.
+ *
+ * Read off `result.ledger`, which carries each pot's own year and the exact
+ * factor that puts it in the units the rest of the run is shown in -- fixed
+ * prices here -- so it is the same money as every other figure on the tab.
+ */
+export function occCapitalAt(result: TypfallResult, age: number): number {
+  const line = result.ledger.find((r) => r.age === age);
+  return line ? line.pots.tjp.close * line.priceFactor : 0;
+}
+
+/**
+ * What to multiply the model's own occupational pension by.
+ *
+ * The capital is given for the year work stops, which is the last year a
+ * premium is paid, so from there on the pot only grows and is then divided --
+ * both linear in the balance. Scaling the payout by the ratio of capitals is
+ * therefore exact wherever the pension is paid out of that pot. It is not
+ * exact for a defined-benefit agreement, where the pension follows the final
+ * salary and the pot is only where the model books it; the tab says so.
+ */
+export function occScaleFor(input: BridgeInput, modelCapital: number): number {
+  if (input.occSource !== "capital") return 1;
+  return modelCapital > 0.5 ? input.occCapital / modelCapital : 0;
+}
+
+/**
  * The years the occupational pension is paid, for a choice.
  *
  * The same two settings the model is given (`tjpPar` and `tempTjpUttag`), read
@@ -411,12 +456,16 @@ const selectedParts = (row: MvaluesRow, parts: BridgeParts): number => {
  * and subtracted from the capital, so two choices that both run out can still
  * be told apart by how badly.
  */
-export function simulate(
-  input: BridgeInput,
-  claim: ClaimRun,
-  ownYearly = 0,
-  toAge: number = LAST_AGE,
-): BridgeChoice {
+export interface SimulateOptions {
+  /** Own mode: the allmän pension this choice pays a year from its claim age. */
+  readonly ownYearly?: number;
+  /** Capital mode: what the model's own occupational pension is multiplied by. */
+  readonly occScale?: number;
+  readonly toAge?: number;
+}
+
+export function simulate(input: BridgeInput, claim: ClaimRun, options: SimulateOptions = {}): BridgeChoice {
+  const { ownYearly = 0, occScale = 1, toAge = LAST_AGE } = options;
   const rows: BridgeYear[] = [];
   const byAge = new Map(claim.rows.map((r) => [r.age, r] as const));
   const occ = occWindow(input, claim.claimAge);
@@ -440,7 +489,13 @@ export function simulate(
       input.source === "own" ? (age >= claim.claimAge ? ownYearly : 0) : row ? selectedParts(row, input.parts) : 0;
     const modelOcc = row?.tjp ?? 0;
     const occupational =
-      input.occSource === "own" ? (age >= occ.from && age <= occ.to ? input.ownOcc * 12 : 0) : modelOcc;
+      input.occSource === "own"
+        ? age >= occ.from && age <= occ.to
+          ? input.ownOcc * 12
+          : 0
+        : input.occSource === "capital"
+          ? modelOcc * occScale
+          : modelOcc;
     const benefits = row?.bidrag ?? 0;
     const modelGross = row?.brutto ?? 0;
     const modelTax = Math.max(0, modelGross - (row?.netto ?? 0));
@@ -506,7 +561,9 @@ export function simulate(
     settledMonthly: (settled?.net ?? 0) / 12,
     firstPublicMonthly: (settled?.publicPension ?? 0) / 12,
     firstParts: Object.fromEntries(PART_KEYS.map((k) => [k, firstParts[k] / 12])) as Record<PartKey, number>,
-    firstOccMonthly: (input.occSource === "own" ? input.ownOcc * 12 : firstOcc) / 12,
+    firstOccMonthly:
+      (input.occSource === "own" ? input.ownOcc * 12 : input.occSource === "capital" ? firstOcc * occScale : firstOcc) /
+      12,
   };
 }
 
@@ -575,6 +632,8 @@ export interface Bridge {
   readonly lifespan: number;
   /** The model's own expected lifespan, unrounded, for a field's hint. */
   readonly modelExpectedLifespan: number;
+  /** The occupational capital the model built by the year work stops. */
+  readonly modelOccCapital: number;
   readonly survival: (age: number) => number;
   /** The first age the later claim has as much capital left as the earlier, or more. */
   readonly breakEven?: number;
@@ -598,8 +657,13 @@ export function compare(
   runs: { early: ClaimRun; late: ClaimRun; modelExpectedLifespan: number },
   deaths: DeathProbabilities,
 ): Bridge {
-  const early = simulate(input, runs.early, input.ownEarly * 12);
-  const late = simulate(input, runs.late, input.ownLate * 12);
+  // The capital the model built by the year work stops, which the capital
+  // typed in is read against. Taken from the late run, as the wage path is:
+  // nothing before the earlier claim differs between the two.
+  const modelOccCapital = occCapitalAt(runs.late.result, input.stopAge);
+  const occScale = occScaleFor(input, modelOccCapital);
+  const early = simulate(input, runs.early, { ownYearly: input.ownEarly * 12, occScale });
+  const late = simulate(input, runs.late, { ownYearly: input.ownLate * 12, occScale });
   const lifespan = input.lifespan > 0 ? input.lifespan : Math.round(runs.modelExpectedLifespan);
   const survival = survivalFrom(input.born, input.stopAge, input.sex, deaths);
   const at = (choice: BridgeChoice, age: number) => choice.rows.find((r) => r.age === age);
@@ -646,6 +710,7 @@ export function compare(
     late,
     lifespan,
     modelExpectedLifespan: runs.modelExpectedLifespan,
+    modelOccCapital,
     survival,
     ...(breakEven === undefined ? {} : { breakEven }),
     ...(simpleBreakEven === undefined ? {} : { simpleBreakEven }),
@@ -677,6 +742,7 @@ export function bridgeRunsKey(input: BridgeInput): string {
     ownLate: _ob,
     occSource: _os,
     ownOcc: _oo,
+    occCapital: _oc,
     ...rest
   } = input;
   return JSON.stringify(rest);

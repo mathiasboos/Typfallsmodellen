@@ -4433,7 +4433,7 @@ const brOccTyped = await brYear(75);
 console.log(
   `bridge tjp own  : ${brOccButtons} buttons, opens on ${brOccPrefill}, 9 000 a month pays ${brOccTyped?.occupational} (model ${brOccModel?.occupational}), allmän ${brOccTyped?.publicPension}`,
 );
-if (brOccButtons !== 2) problems.push(`the occupational amount offers ${brOccButtons} choices, expected 2`);
+if (brOccButtons !== 3) problems.push(`the occupational amount offers ${brOccButtons} choices, expected 3`);
 if (!(brOccPrefill > 0)) problems.push(`the occupational amount opened on ${brOccPrefill}, expected the model's own`);
 if (!brOccTyped || Math.abs(brOccTyped.occupational - 108_000) > 1) {
   problems.push(`typing 9 000 a month paid ${brOccTyped?.occupational} a year, expected 108 000`);
@@ -4446,6 +4446,34 @@ await tab.waitForTimeout(350);
 if ((await brYear(75))?.occupational !== brOccModel?.occupational) {
   problems.push("going back to the model kept the typed occupational pension");
 }
+
+// The third way of giving it: a capital. Switching to it changes nothing --
+// the box opens on the capital the model built -- and halving that capital
+// halves the pension, which is what "scaled in proportion" means.
+await tab.locator('[data-action="bridge-occ-source"] button[data-source="capital"]').click();
+await tab.waitForTimeout(400);
+const brCapital = Number(await tab.locator('[data-setting="bridgeOccCapital"]').inputValue());
+const brAtModelCapital = await brYear(75);
+const brCapBox = tab.locator('[data-setting="bridgeOccCapital"]');
+await brCapBox.fill(String(Math.round(brCapital / 2)));
+await brCapBox.dispatchEvent("change");
+await tab.waitForTimeout(400);
+const brHalved = await brYear(75);
+console.log(
+  `bridge tjp cap  : opens on ${brCapital} kr paying ${brAtModelCapital?.occupational}, half of it pays ${brHalved?.occupational}`,
+);
+if (!(brCapital > 100_000)) problems.push(`the occupational capital opened on ${brCapital}, expected the model's own`);
+if (brAtModelCapital?.occupational !== brOccModel?.occupational) {
+  problems.push(`the model's own capital paid ${brAtModelCapital?.occupational}, expected ${brOccModel?.occupational}`);
+}
+if (!brHalved || Math.abs(brHalved.occupational - (brOccModel?.occupational ?? 0) / 2) > 2) {
+  problems.push(`half the capital paid ${brHalved?.occupational}, expected half of ${brOccModel?.occupational}`);
+}
+if (brHalved?.publicPension !== brOccModel?.publicPension) {
+  problems.push(`the capital moved the allmän pension to ${brHalved?.publicPension}`);
+}
+await tab.locator('[data-action="bridge-occ-source"] button[data-source="model"]').click();
+await tab.waitForTimeout(350);
 
 // The figures' own marks ("Lever till", "Jämnt ut") sit inside the drawing:
 // hung off the plot's top edge they are cut by the viewBox, and a label that

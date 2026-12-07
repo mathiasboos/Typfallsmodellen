@@ -1830,11 +1830,26 @@ this rule and not offering the controls at all.
 Typing one's own amounts starts from the model's rather than from nought (`pickSource`), because the
 first thing anyone does with a forecast of their own is compare it with the model's — and two empty
 boxes would read as a page of zeroes until both were filled. The occupational pension has a switch
-of its own (`occSource`, `ownOcc`), because the person with an Alecta statement in hand knows what
-*that* pension pays and not what their inkomstpension will be, and the other way round; what is
-typed there is paid over the window `occWindow` reads off `occFrom`/`occYears`, the same two
-settings the model is given. The tax, the benefits, the savings and the mortality stay the model's
-either way.
+of its own (`occSource`), because the person with an Alecta statement in hand knows what *that*
+pension pays and not what their inkomstpension will be, and the other way round. It takes three
+values rather than two: the model's own, a **capital** (`occCapital`), or the amount per month
+(`ownOcc`, paid over the window `occWindow` reads off `occFrom`/`occYears`, the same two settings
+the model is given). The tax, the benefits, the savings and the mortality stay the model's whichever
+is chosen.
+
+**A capital is answered by scaling, not by the workbook's own known-balance mechanism.** `pbhYear`
+would have been the obvious route — Adv_settings row 90 is exactly "Kapitalvärde tjänstepension" —
+but it replaces *every* pot at once, and `closeBalances` then sets the guarantee base to
+`pbhIp / ipPbh`, a ratio of about 1 where a balance should be (the workbook's own behaviour, noted
+in `drawdown.ts`). Injecting a tjp capital that way would quietly wipe the garantipension out of a
+comparison that has a checkbox for it. So instead `occCapitalAt` reads the pot the model built by
+the year work stops off `result.ledger` — `pots.tjp.close * priceFactor`, the same figures
+"Portföljvärde" shows — and `occScaleFor` multiplies the model's own payout by the ratio of the two
+capitals. The year work stops is the last year a premium is paid, so from there the pot only grows
+and is then divided, both linear in the balance: the scaling is exact wherever the pension comes out
+of that pot. It is not exact for a defined-benefit agreement, where the pension follows the final
+salary, and the tab's own note says so. Like the parts and the typed amounts, it is a reading of
+rows the engine already produced, so it re-runs nothing.
 
 The form carries the comparison itself rather than listing it as two more fields: `.bridge-choice`
 cards hold each choice's claim age and what it pays a month before tax the first whole year, with
