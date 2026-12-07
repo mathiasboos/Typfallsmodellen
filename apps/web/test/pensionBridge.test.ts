@@ -305,3 +305,50 @@ describe("the runs the comparison is read from", () => {
     expect(bridgeRunsKey(input({ lateAge: 71 }))).not.toBe(one);
   });
 });
+
+describe("an occupational pension of one's own", () => {
+  const typed = (over: Partial<BridgeInput> = {}) =>
+    bridgeFor({ occSource: "own", ownOcc: 10_000, occFrom: 64, ...over });
+
+  it("pays what was typed, over the period and from the age chosen", () => {
+    const b = typed({ occYears: 5 });
+    expect(b.at(b.late, 64)?.occupational).toBe(120_000);
+    expect(b.at(b.late, 68)?.occupational).toBe(120_000);
+    expect(b.at(b.late, 69)?.occupational).toBe(0);
+  });
+
+  it("runs to the end when the payout is lifelong", () => {
+    const b = typed({ occYears: LIFELONG });
+    expect(b.at(b.late, 95)?.occupational).toBe(120_000);
+  });
+
+  it("follows each choice's own claim age where it is asked to", () => {
+    const b = typed({ occFrom: OCC_FOLLOWS_CLAIM, occYears: LIFELONG });
+    expect(b.at(b.early, b.early.claimAge)?.occupational).toBe(120_000);
+    expect(b.at(b.late, b.late.claimAge - 1)?.occupational).toBe(0);
+    expect(b.at(b.late, b.late.claimAge)?.occupational).toBe(120_000);
+  });
+
+  it("leaves the allmän pension and the model's own tax rate alone", () => {
+    const model = bridgeFor({ occFrom: 64 });
+    const b = typed();
+    const age = 75;
+    expect(b.at(b.late, age)?.publicPension).toBe(model.at(model.late, age)?.publicPension);
+    // The gross moved with the occupational pension, and the tax with the gross.
+    const mine = b.at(b.late, age)!;
+    expect(mine.tax / mine.gross).toBeCloseTo(
+      model.at(model.late, age)!.tax / model.at(model.late, age)!.gross,
+      9,
+    );
+  });
+
+  it("quotes the model's own first whole year until one is typed", () => {
+    const model = bridgeFor({ occFrom: 64, occYears: LIFELONG });
+    expect(model.late.firstOccMonthly).toBeGreaterThan(0);
+    expect(typed({ occYears: LIFELONG }).late.firstOccMonthly).toBe(10_000);
+  });
+
+  it("is the same runs either way", () => {
+    expect(bridgeRunsKey(input({ occSource: "own", ownOcc: 10_000 }))).toBe(bridgeRunsKey(input()));
+  });
+});
