@@ -4,9 +4,13 @@ import { contextFromSettings } from "@typfallsmodellen/engine";
 
 import { loadDeathProbabilities } from "../src/deaths.js";
 import {
+  ALL_PARTS,
+  BOUNDS,
   LIFELONG,
+  PART_KEYS,
   OCC_FOLLOWS_CLAIM,
   SEX,
+  bridgeRunsKey,
   computeBridge,
   defaultBridgeInput,
   normaliseBridge,
@@ -213,5 +217,91 @@ describe("the chance of being alive", () => {
     expect(women).toBeGreaterThan(men);
     expect(both).toBeGreaterThan(men);
     expect(both).toBeLessThan(women);
+  });
+});
+
+describe("what the comparison counts", () => {
+  const full = bridgeFor();
+
+  it("leaves the model's own gross, tax and net untouched with every part in", () => {
+    // The parts and the typed amounts are read after the run, so the shipped
+    // case must come out of the new path exactly as it did out of the old.
+    const only = bridgeFor({ parts: { ip: true, pp: true, garp: true, ptillagg: true } });
+    expect(only.at(only.late, 75)).toEqual(full.at(full.late, 75));
+  });
+
+  it("drops a part from the pension and from the tax with it", () => {
+    const without = bridgeFor({ parts: { ...ALL_PARTS, pp: false } });
+    // Read in the first whole year, which is the one `firstParts` splits.
+    const age = full.late.claimAge + 1;
+    const a = full.at(full.late, age)!;
+    const b = without.at(without.late, age)!;
+    const premium = full.late.firstParts.pp * 12;
+    expect(premium).toBeGreaterThan(0);
+    expect(a.publicPension - b.publicPension).toBeCloseTo(premium, -2);
+    expect(b.tax).toBeLessThan(a.tax);
+    // Taxed at the rate the model found for that year: the net falls by the
+    // part less its share of the tax, never by more than the part itself.
+    expect(a.net - b.net).toBeLessThan(premium);
+    expect(a.net - b.net).toBeGreaterThan(0);
+  });
+
+  it("reads an empty set as the whole pension rather than as nothing", () => {
+    const none = normaliseBridge(input({ parts: { ip: false, pp: false, garp: false, ptillagg: false } }));
+    expect(none.parts).toEqual(ALL_PARTS);
+  });
+
+  it("splits the first year by part, and the parts add up to what the choice pays", () => {
+    const sum = PART_KEYS.reduce((s, k) => s + full.late.firstParts[k], 0);
+    expect(sum).toBeCloseTo(full.late.firstPublicMonthly, 6);
+    expect(full.late.firstParts.ip).toBeGreaterThan(full.late.firstParts.pp);
+  });
+});
+
+describe("amounts of one's own", () => {
+  const own = bridgeFor({ source: "own", ownEarly: 20_000, ownLate: 30_000 });
+
+  it("pays what was typed, from each choice's own claim age", () => {
+    expect(own.at(own.early, own.early.claimAge + 1)?.publicPension).toBe(20_000 * 12);
+    expect(own.at(own.late, own.late.claimAge + 1)?.publicPension).toBe(30_000 * 12);
+    expect(own.at(own.late, own.late.claimAge - 1)?.publicPension).toBe(0);
+  });
+
+  it("keeps the occupational pension and the tax the model's", () => {
+    const model = bridgeFor({ occFrom: 64 });
+    const typed = bridgeFor({ occFrom: 64, source: "own", ownEarly: 20_000, ownLate: 30_000 });
+    expect(typed.at(typed.late, 66)?.occupational).toBe(model.at(model.late, 66)?.occupational);
+    expect(typed.at(typed.late, 75)?.tax).toBeGreaterThan(0);
+  });
+
+  it("is clamped to the amounts a field may hold", () => {
+    expect(normaliseBridge(input({ ownEarly: -5, ownLate: 9_000_000 })).ownEarly).toBe(0);
+    expect(normaliseBridge(input({ ownLate: 9_000_000 })).ownLate).toBe(BOUNDS.ownMonthly.max);
+  });
+});
+
+describe("what waiting buys a month", () => {
+  it("says it as a share of the earlier claim and as a rate per year waited", () => {
+    const b = bridgeFor({ earlyAge: 64, lateAge: 70 });
+    const ratio = b.late.firstPublicMonthly / b.early.firstPublicMonthly;
+    expect(b.monthlyGain).toBeCloseTo(ratio - 1, 9);
+    expect(b.monthlyGainPerYear).toBeCloseTo(ratio ** (1 / 6) - 1, 9);
+    expect(b.monthlyGain!).toBeGreaterThan(b.monthlyGainPerYear!);
+  });
+
+  it("says nothing where the earlier claim pays nothing to compare against", () => {
+    const b = bridgeFor({ source: "own", ownEarly: 0, ownLate: 30_000 });
+    expect(b.monthlyGain).toBeUndefined();
+    expect(b.monthlyGainPerYear).toBeUndefined();
+  });
+});
+
+describe("the runs the comparison is read from", () => {
+  it("are the same runs whatever is in the comparison, so only the reading changes", () => {
+    const one = bridgeRunsKey(input());
+    expect(bridgeRunsKey(input({ parts: { ...ALL_PARTS, garp: false } }))).toBe(one);
+    expect(bridgeRunsKey(input({ source: "own", ownEarly: 1_000, ownLate: 2_000 }))).toBe(one);
+    // The claim ages are the runs themselves, so those do change it.
+    expect(bridgeRunsKey(input({ lateAge: 71 }))).not.toBe(one);
   });
 });

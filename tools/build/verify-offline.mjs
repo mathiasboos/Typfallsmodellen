@@ -4337,13 +4337,108 @@ if (!brDownloads.includes("pensionsbrygga.csv") || !brDownloads.includes("pensio
   problems.push(`the bridge offers ${brDownloads.join(", ")}, expected pensionsbrygga.csv and .xlsx`);
 }
 
+// The two choices read as cards: a claim age and what the allmän pension pays a
+// month the first whole year. In the model's own mode that amount is a
+// read-out, not a box to type in, and the line under the cards says what
+// waiting buys -- as a share and as a rate per year waited.
+const brCards = await tab.locator('[data-role="bridge-choices"] .bridge-choice').count();
+const brCardA = Number(await tab.locator('[data-setting="bridgeOwnEarly"]').inputValue());
+const brCardB = Number(await tab.locator('[data-setting="bridgeOwnLate"]').inputValue());
+const brReadonly = await tab.locator('[data-setting="bridgeOwnEarly"]').evaluate((el) => el.readOnly);
+const brGain = ((await tab.locator('[data-role="bridge-gain"]').textContent()) ?? "").trim();
+console.log(`bridge cards    : ${brCards} cards, A ${brCardA} / B ${brCardB} kr per month, read-only ${brReadonly}, "${brGain}"`);
+if (brCards !== 2 || !brReadonly) problems.push(`the choices show ${brCards} cards, read-only ${brReadonly}`);
+if (!(brCardB > brCardA && brCardA > 10_000)) problems.push(`the cards read ${brCardA} / ${brCardB} kr a month, expected B above A`);
+if (!/%/.test(brGain) || (brGain.match(/%/g) ?? []).length !== 2) {
+  problems.push(`the gain line reads "${brGain}", expected a share and a rate per year`);
+}
+
+// The parts of the allmän pension: four, each with its own amount in both
+// choices, and leaving one out takes it out of the comparison -- and out of
+// the tax with it, which is what makes the answer move at all.
+const brParts = await tab.locator('[data-role="bridge-parts"] input[type="checkbox"]').count();
+const brPremium = Number(
+  ((await tab.locator('[data-role="bridge-parts-table"] tbody tr').nth(1).locator("td").nth(2).textContent()) ?? "0")
+    .replace(/[^\d]/g, ""),
+);
+const brWithPp = ((await tab.locator(".pa-verdict").textContent()) ?? "").trim();
+await tab.locator('[data-role="bridge-parts"] input[data-part="pp"]').uncheck();
+await tab.waitForTimeout(300);
+const brWithoutPp = ((await tab.locator(".pa-verdict").textContent()) ?? "").trim();
+const brCardBNoPp = Number(await tab.locator('[data-setting="bridgeOwnLate"]').inputValue());
+console.log(`bridge parts    : ${brParts} parts, B premium ${brPremium} kr, B total ${brCardB} -> ${brCardBNoPp}`);
+if (brParts !== 4) problems.push(`the comparison offers ${brParts} parts, expected 4`);
+if (Math.abs(brCardB - brCardBNoPp - brPremium) > 2) {
+  problems.push(`leaving the premium pension out took ${brCardB - brCardBNoPp} kr off B, expected ${brPremium}`);
+}
+if (brWithPp === brWithoutPp) problems.push("leaving the premium pension out did not change the answer");
+await tab.locator('[data-role="bridge-parts"] input[data-part="pp"]').check();
+await tab.waitForTimeout(300);
+if (((await tab.locator(".pa-verdict").textContent()) ?? "").trim() !== brWithPp) {
+  problems.push("putting the premium pension back did not restore the answer");
+}
+
+// Amounts of one's own: the boxes open on the model's own figures rather than
+// on nought, the parts go away (they are the model's split, not yours), and
+// what is typed is what the comparison pays.
+await tab.locator('[data-action="bridge-source"] button[data-source="own"]').click();
+await tab.waitForTimeout(300);
+const brOwnStart = Number(await tab.locator('[data-setting="bridgeOwnLate"]').inputValue());
+const brPartsHidden = await tab.locator('[data-role="bridge-parts"]').evaluate((el) => el.hidden);
+const brOwnBox = tab.locator('[data-setting="bridgeOwnLate"]');
+await brOwnBox.fill("40000");
+await brOwnBox.dispatchEvent("change");
+await tab.waitForTimeout(350);
+const brTyped = await brYear(75);
+console.log(`bridge own      : opens on ${brOwnStart}, parts hidden ${brPartsHidden}, 40 000 a month pays ${brTyped?.publicPension} at 75`);
+if (Math.abs(brOwnStart - brCardB) > 1) problems.push(`own values opened on ${brOwnStart}, expected the model's ${brCardB}`);
+if (!brPartsHidden) problems.push("the parts are still shown while the amounts are typed in");
+if (!brTyped || Math.abs(brTyped.publicPension - 480_000) > 1) {
+  problems.push(`typing 40 000 a month paid ${brTyped?.publicPension} a year, expected 480 000`);
+}
+await tab.locator('[data-action="bridge-source"] button[data-source="model"]').click();
+await tab.waitForTimeout(350);
+const brBackToModel = await brYear(75);
+if (!brBackToModel || brBackToModel.publicPension === 480_000) problems.push("going back to the model kept the typed amount");
+
+// The lifespan: five buttons for the ages people ask about, and the field's own
+// hint says the chance of getting there.
+const brLifeButtons = await tab.locator('[data-action="bridge-lifespan"] button').count();
+await tab.locator('[data-action="bridge-lifespan"] button[data-lifespan="90"]').click();
+await tab.waitForTimeout(350);
+const brLifeField = await tab.locator('[data-setting="bridgeLifespan"]').inputValue();
+const brLifeVerdict = ((await tab.locator(".pa-verdict").textContent()) ?? "").trim();
+const brLifeHint = (
+  (await tab.locator('[data-setting="bridgeLifespan"]').evaluate((el) => el.closest(".field")?.querySelector(".field-hint")?.textContent)) ?? ""
+).trim();
+console.log(`bridge lifespan : ${brLifeButtons} buttons, field "${brLifeField}", hint "${brLifeHint}"`);
+if (brLifeButtons !== 5 || brLifeField !== "90") problems.push(`the lifespan picker: ${brLifeButtons} buttons, field "${brLifeField}"`);
+if (!/90/.test(brLifeVerdict)) problems.push(`planning to 90 left the verdict reading "${brLifeVerdict}"`);
+if (!/90/.test(brLifeHint) || !/%/.test(brLifeHint)) problems.push(`the lifespan hint reads "${brLifeHint}", expected the chance of living that long`);
+await tab.locator('[data-action="bridge-lifespan"] button[data-lifespan="0"]').click();
+await tab.waitForTimeout(350);
+
+// "Så räknas det" is sectioned now, not one column of notes.
+const brHeads = await tab.locator(".pa-results .panel").last().locator(".pa-subhead").count();
+console.log(`bridge note     : ${brHeads} sections`);
+if (brHeads < 7) problems.push(`"Så räknas det" has ${brHeads} sections, expected one per question`);
+
 await tab.locator(".langs button", { hasText: "EN" }).click();
 await tab.waitForTimeout(350);
 const brEnTab = ((await tab.locator('.screen-toggle .panel-btn[data-screen="bridge"]').textContent()) ?? "").trim();
 const brEnVerdict = ((await tab.locator(".pa-verdict").textContent()) ?? "").trim();
-console.log(`bridge English  : "${brEnTab}" / "${brEnVerdict}"`);
-if (brEnTab !== "Pension bridge" || /[åäö]/i.test(brEnVerdict)) {
-  problems.push(`the bridge reads "${brEnTab}" / "${brEnVerdict}" in English`);
+const brEnForm = (
+  (await tab.locator('[data-action="bridge-source"]').textContent()) +
+  " " +
+  ((await tab.locator('[data-role="bridge-gain"]').textContent()) ?? "") +
+  " " +
+  ((await tab.locator('[data-role="bridge-parts"]').textContent()) ?? "")
+)
+  .replace(/\s+/g, " ")
+  .trim();
+console.log(`bridge English  : "${brEnTab}" / "${brEnVerdict}" / "${brEnForm.slice(0, 80)}…"`);
+if (brEnTab !== "Pension bridge" || /[åäö]/i.test(brEnVerdict) || /[åäö]/i.test(brEnForm)) {
+  problems.push(`the bridge reads "${brEnTab}" / "${brEnVerdict}" / "${brEnForm}" in English`);
 }
 await tab.locator(".langs button", { hasText: "SV" }).click();
 await tab.waitForTimeout(300);

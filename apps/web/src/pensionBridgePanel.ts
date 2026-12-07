@@ -21,21 +21,34 @@ import { kronor, percent as share } from "./format.js";
 import type { Lang } from "./i18n.js";
 import { h, mkr, panel, row, say, signed, tableOf, tkr } from "./pensionAgeUi.js";
 import {
+  ALL_PARTS,
   BOUNDS,
   LAST_AGE,
   LIFELONG,
   OCC_FOLLOWS_CLAIM,
   OCC_PAYOUTS,
+  PART_KEYS,
   SEX,
   bridgeRunsKey,
-  computeBridge,
+  compare,
   defaultBridgeInput,
   earliestClaim,
   normaliseBridge,
   occPayoutName,
+  partName,
   riktalderOf,
+  runClaims,
 } from "./pensionBridge.js";
-import type { Bridge, BridgeChoice, BridgeInput, BridgeYear, SexId } from "./pensionBridge.js";
+import type {
+  Bridge,
+  BridgeChoice,
+  BridgeInput,
+  BridgeSource,
+  BridgeYear,
+  ClaimRun,
+  PartKey,
+  SexId,
+} from "./pensionBridge.js";
 import { EARLY_COLOUR, LATE_COLOUR, bridgeLegend, renderBridgeFigure } from "./pensionBridgeChart.js";
 import type { BridgeMark, BridgeSeries } from "./pensionBridgeChart.js";
 import { cell, csvLine, delimiterFor, headCell } from "./tables.js";
@@ -86,8 +99,8 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
   let view: View = "capital";
   let sourcesChoice: "a" | "b" = "b";
   let bridge: Bridge | undefined;
-  /** The last runs, kept while only the pot, the spending or the lifespan move. */
-  let cached: { key: string; bridge: Bridge } | undefined;
+  /** The last runs, kept while only the budget, the lifespan or the comparison move. */
+  let cached: { key: string; runs: { early: ClaimRun; late: ClaimRun; modelExpectedLifespan: number } } | undefined;
 
   const relabels: Relabel[] = [];
   const element = h("div", "pa-panel");
@@ -105,6 +118,19 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     apply(lang);
     relabels.push(apply);
     grid.append(title);
+  }
+
+  /** A row of buttons under a caption, as the other tabs' pickers read. */
+  function pick(box: HTMLElement, caption: (l: Lang) => string): HTMLElement {
+    const wrap = h("div", "pa-pick");
+    const label = h("span", "pa-pick-label");
+    const apply = (l: Lang) => {
+      label.textContent = caption(l);
+    };
+    apply(lang);
+    relabels.push(apply);
+    wrap.append(label, box);
+    return wrap;
   }
 
   /** Every control writes through here, so one place normalises and redraws. */
@@ -153,13 +179,177 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     hint: say(l, "lönen upphör, inga nya pensionsrätter", "the salary stops, no new pension rights"),
   }));
 
-  const earlyField = number(input.earlyAge, BOUNDS.claimAge, (earlyAge) => set({ earlyAge }));
-  earlyField.element.dataset.setting = "bridgeEarly";
-  const earlyLabel = field(earlyField.element, (l) => ({ label: say(l, "Val A: tar ut vid ålder", "Choice A: claim at age") }));
+  /**
+   * Where the allmän pension's amounts come from.
+   *
+   * The tab's whole claim is that the model answers the question, so the model
+   * is what it opens on. But a person who has a real forecast in hand -- from
+   * minPension, or an orange envelope -- is better served by their own numbers
+   * than by a typfall that is only near them, and the comparison itself (the
+   * bridge, the tax, the break-even) is the same either way. Typing one in
+   * says only what the allmän pension pays; everything else stays the model's.
+   */
+  const sourceBox = h("div", "panel-toggle pa-toggle");
+  sourceBox.dataset.action = "bridge-source";
+  const SOURCE_TEXT: readonly { key: BridgeSource; text: (l: Lang) => string }[] = [
+    { key: "model", text: (l) => say(l, "Från Typfallsmodellen", "Use Typfallsmodellen") },
+    { key: "own", text: (l) => say(l, "Mata in själv", "Enter them") },
+  ];
+  const sourceButtons = SOURCE_TEXT.map((choice) => {
+    const button = h("button", "panel-btn");
+    button.type = "button";
+    button.dataset.source = choice.key;
+    button.addEventListener("click", () => pickSource(choice.key));
+    sourceBox.append(button);
+    return { ...choice, button };
+  });
+  const nameSources = (l: Lang) => {
+    for (const one of sourceButtons) one.button.textContent = one.text(l);
+  };
+  relabels.push(nameSources);
+  nameSources(lang);
+  grid.append(pick(sourceBox, (l) => say(l, "Allmänna pensionens belopp", "The public pension's amounts")));
 
-  const lateField = number(input.lateAge, BOUNDS.claimAge, (lateAge) => set({ lateAge }));
-  lateField.element.dataset.setting = "bridgeLate";
-  const lateLabel = field(lateField.element, (l) => ({ label: say(l, "Val B: tar ut vid ålder", "Choice B: claim at age") }));
+  /**
+   * Switching to own amounts starts from the model's own, rather than nought.
+   *
+   * Two empty boxes would make every figure on the page read zero until both
+   * are filled, and the first thing anybody does with their own forecast is
+   * compare it with the model's -- which needs the model's to still be there.
+   */
+  function pickSource(source: BridgeSource): void {
+    if (source === "own" && input.source === "model" && bridge) {
+      set({
+        source,
+        ownEarly: Math.round(bridge.early.firstPublicMonthly),
+        ownLate: Math.round(bridge.late.firstPublicMonthly),
+      });
+      return;
+    }
+    set({ source });
+  }
+
+  const choices = h("div", "bridge-choices");
+  choices.dataset.role = "bridge-choices";
+  grid.append(choices);
+
+  /** One choice's card: its claim age, and what the allmän pension pays a month. */
+  function choiceCard(
+    key: "a" | "b",
+    colour: string,
+    title: (l: Lang) => string,
+    tag: (l: Lang) => string,
+    age: { value: number; apply: (v: number) => void; setting: string },
+    own: { value: number; apply: (v: number) => void; setting: string },
+  ) {
+    const card = h("div", "bridge-choice");
+    card.dataset.choice = key;
+    card.style.borderTopColor = `var(${colour})`;
+    const head = h("p", "kpi-label");
+    const name = document.createElement("span");
+    const kind = h("span", "bridge-choice-tag");
+    head.append(name, kind);
+    card.append(head);
+    choices.append(card);
+
+    const inner = fieldSet(card, relabels, lang);
+    const ageField = inner.number(age.value, BOUNDS.claimAge, age.apply);
+    ageField.element.dataset.setting = age.setting;
+    const ageLabel = inner.field(ageField.element, (l) => ({ label: say(l, "Tar ut vid ålder", "Claim at age") }));
+
+    const ownField = inner.number(own.value, BOUNDS.ownMonthly, own.apply);
+    ownField.element.dataset.setting = own.setting;
+    inner.field(ownField.element, (l) => ({
+      label: say(l, "Allmän pension per månad, före skatt", "Public pension per month, before tax"),
+      hint: say(l, "första hela året", "the first whole year"),
+    }));
+
+    relabels.push((l) => {
+      name.textContent = title(l);
+      kind.textContent = tag(l);
+    });
+    name.textContent = title(lang);
+    kind.textContent = tag(lang);
+    return { ageField, ownField, ageLabel };
+  }
+
+  const cardA = choiceCard(
+    "a",
+    EARLY_COLOUR,
+    (l) => say(l, "Val A", "Choice A"),
+    (l) => say(l, "ta ut tidigt", "claim early"),
+    { value: input.earlyAge, apply: (earlyAge) => set({ earlyAge }), setting: "bridgeEarly" },
+    { value: input.ownEarly, apply: (ownEarly) => set({ ownEarly }), setting: "bridgeOwnEarly" },
+  );
+  const cardB = choiceCard(
+    "b",
+    LATE_COLOUR,
+    (l) => say(l, "Val B", "Choice B"),
+    (l) => say(l, "vänta", "wait"),
+    { value: input.lateAge, apply: (lateAge) => set({ lateAge }), setting: "bridgeLate" },
+    { value: input.ownLate, apply: (ownLate) => set({ ownLate }), setting: "bridgeOwnLate" },
+  );
+  const earlyField = cardA.ageField;
+  const lateField = cardB.ageField;
+  const earlyLabel = cardA.ageLabel;
+  const lateLabel = cardB.ageLabel;
+
+  /** What waiting buys a month, under the two cards it is the difference between. */
+  const gainNote = h("p", "pa-note bridge-gain");
+  gainNote.dataset.role = "bridge-gain";
+  grid.append(gainNote);
+
+  /**
+   * Which parts of the allmän pension the comparison counts.
+   *
+   * Rebuilt on every render because the amounts beside each box are read off
+   * the run, and the boxes themselves are only four.
+   */
+  const partsBox = h("div", "bridge-parts");
+  partsBox.dataset.role = "bridge-parts";
+  grid.append(partsBox);
+
+  function drawParts(b: Bridge | undefined, l: Lang): void {
+    partsBox.replaceChildren();
+    partsBox.hidden = input.source === "own";
+    if (partsBox.hidden) return;
+    const heads = [
+      headCell(say(l, "I jämförelsen", "In the comparison")),
+      headCell(b ? say(l, `A, ${b.early.claimAge} år`, `A, age ${b.early.claimAge}`) : "A"),
+      headCell(b ? say(l, `B, ${b.late.claimAge} år`, `B, age ${b.late.claimAge}`) : "B"),
+    ];
+    const rows = PART_KEYS.map((key) => {
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = input.parts[key];
+      box.dataset.part = key;
+      box.addEventListener("change", () => set({ parts: { ...input.parts, [key]: box.checked } }));
+      const label = document.createElement("label");
+      label.className = "bridge-part";
+      const text = document.createElement("span");
+      text.textContent = partName(key, l);
+      label.append(box, text);
+      const first = document.createElement("td");
+      first.append(label);
+      return row([
+        first,
+        cell(b ? kronor(Math.round(b.early.firstParts[key]), l) : "–", "num"),
+        cell(b ? kronor(Math.round(b.late.firstParts[key]), l) : "–", "num"),
+      ]);
+    });
+    partsBox.append(tableOf("bridge-parts-table", "bridge-parts-table", heads, rows));
+    partsBox.append(
+      h(
+        "p",
+        "pa-note",
+        say(
+          l,
+          `Kronor per månad före skatt, första hela året, ur Typfallsmodellen. Pensionsrätter tjänas in till den ålder du slutar arbeta. Garantipension och inkomstpensionstillägg betalas tidigast från riktåldern (${riktalderOf(input.born)} år) och prövas mot inkomstpensionen.`,
+          `Kronor per month before tax, the first whole year, from Typfallsmodellen. Pension rights are earned until the age you stop working. The guarantee pension and the income pension supplement are paid from the target retirement age (${riktalderOf(input.born)}) at the earliest and are tested against the income pension.`,
+        ),
+      ),
+    );
+  }
 
   group("Tjänstepension", "Occupational pension");
   const occFollows = check(input.occFrom === OCC_FOLLOWS_CLAIM, (on) =>
@@ -205,14 +395,56 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
   }));
 
   group("Antaganden", "Assumptions");
+  /**
+   * The ages worth planning to, as buttons.
+   *
+   * The answer moves more with this number than with anything else on the
+   * form, so it should be a thing you push rather than a thing you type: the
+   * four ages are the ones people actually ask about, and "modellens egen" is
+   * the model's own expected lifespan for this cohort, which the field reads
+   * as 0.
+   */
+  const LIFESPAN_PRESETS: readonly number[] = [0, 85, 90, 95, 100];
+  const lifespanBox = h("div", "panel-toggle pa-toggle");
+  lifespanBox.dataset.action = "bridge-lifespan";
+  lifespanBox.setAttribute("role", "group");
+  const lifespanButtons = LIFESPAN_PRESETS.map((age) => {
+    const button = h("button", "panel-btn");
+    button.type = "button";
+    button.dataset.lifespan = String(age);
+    button.addEventListener("click", () => set({ lifespan: age }));
+    lifespanBox.append(button);
+    return { age, button };
+  });
+  const nameLifespans = (l: Lang) => {
+    for (const one of lifespanButtons) {
+      one.button.textContent =
+        one.age === 0 ? say(l, "Modellens egen", "The model's own") : say(l, `${one.age} år`, String(one.age));
+    }
+  };
+  relabels.push(nameLifespans);
+  nameLifespans(lang);
+  grid.append(pick(lifespanBox, (l) => say(l, "Planerar till", "Plan to")));
+
   const lifespanField = number(input.lifespan, { min: 0, max: BOUNDS.lifespan.max, step: 1 }, (lifespan) =>
     set({ lifespan }),
   );
   lifespanField.element.dataset.setting = "bridgeLifespan";
   const lifespanLabel = field(lifespanField.element, (l) => ({
-    label: say(l, "Lever till ålder", "Lives to age"),
-    hint: say(l, "0 = modellens egen", "0 = the model's own"),
+    label: say(l, "Planerar till ålder", "Plan to age"),
+    hint: lifespanHint(l),
   }));
+
+  /** The chance of living to the age being planned to, read from the age work stops. */
+  function lifespanHint(l: Lang): string {
+    if (!bridge) return say(l, "0 = modellens egen", "0 = the model's own");
+    const chance = share(bridge.survival(bridge.lifespan), l);
+    return say(
+      l,
+      `Chans att leva till ${bridge.lifespan}: ${chance} (från ${bridge.input.stopAge} år). 0 = modellens egen.`,
+      `Chance of living to ${bridge.lifespan}: ${chance} (from age ${bridge.input.stopAge}). 0 = the model's own.`,
+    );
+  }
 
   const sexSelect = select(SEX_CHOICES, input.sex, (sex) => set({ sex: sex as SexId }));
   sexSelect.element.dataset.setting = "bridgeSex";
@@ -259,6 +491,17 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     stopField.setValue(input.stopAge);
     earlyField.setValue(input.earlyAge);
     lateField.setValue(input.lateAge);
+    for (const one of sourceButtons) one.button.classList.toggle("active", one.key === input.source);
+    for (const one of lifespanButtons) one.button.classList.toggle("active", one.age === input.lifespan);
+    // Typed amounts are the person's own; the model's are shown read-only, so
+    // the box always holds the number the comparison was actually run on.
+    for (const [box, value] of [
+      [cardA.ownField, input.ownEarly],
+      [cardB.ownField, input.ownLate],
+    ] as const) {
+      box.element.readOnly = input.source === "model";
+      if (input.source === "own") box.setValue(value);
+    }
     occFollows.checked = input.occFrom === OCC_FOLLOWS_CLAIM;
     occFromWrap(currentLang);
     (occFromField.element.closest(".field") as HTMLElement | null)?.toggleAttribute(
@@ -277,15 +520,15 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
 
   function compute(): Bridge | undefined {
     if (!context || !deaths) return undefined;
+    // `input` is normalised on the way in, so the key and the runs are the
+    // ones the comparison is about to be read at. Only the pot, the spending,
+    // the lifespan, the sex or what is in the comparison moved: the runs
+    // stand, and only the bridge arithmetic is done again -- which is the
+    // whole point of the parts and the typed amounts being read afterwards.
     const key = bridgeRunsKey(input);
-    if (cached && cached.key === key) {
-      // Only the pot, the spending, the lifespan or the sex moved: the runs
-      // stand, so only the bridge arithmetic is done again.
-      return computeBridge(input, context, deaths);
-    }
-    const next = computeBridge(input, context, deaths);
-    cached = { key, bridge: next };
-    return next;
+    const runs = cached && cached.key === key ? cached.runs : runClaims(input, context, deaths);
+    cached = { key, runs };
+    return compare(input, runs, deaths);
   }
 
   function ages(b: Bridge): number[] {
@@ -840,23 +1083,148 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     return box.section;
   }
 
+  /**
+   * "Så räknas det": what the tab does, in the order somebody reading the
+   * answer would ask it.
+   *
+   * Long, and deliberately so -- the figure above is a comparison of two
+   * choices over thirty years, and the one question it always raises is what
+   * is in it. Each section is a heading and either prose or points; the
+   * numbers in it are read off the person being shown, not written into the
+   * text, so it cannot drift from the run.
+   */
   function renderNote(b: Bridge, l: Lang): HTMLElement {
     const box = panel(say(l, "Så räknas det", "How this is worked out"));
-    const sv = [
-        `Hela pensionssidan är modellens egen: inkomstpension med sitt delningstal, premiepension, garantipension, inkomstpensionstillägg, tjänstepensionens premier och kapital, och skatten på alltihop med det förhöjda grundavdraget. Modellen körs en gång per uttagsålder.`,
-        `Att sluta arbeta före uttaget finns det ingen inställning för i arbetsboken — lönen upphör där pensionen börjar. Här görs det med en egen lönebana, nollställd från den ålder du slutar arbeta: pensionsrätterna slutar tjänas in samma år och tjänstepensionens premier med dem, men pensionen börjar ändå först vid uttagsåldern. Det är samma mekanism som Deltid i Avancerat, på noll procent och utan slut.`,
-        `Bryggan själv är det här fliken lägger till: ett utgiftsmål per år, vad pensionerna efter skatt inte räcker till tas ur sparandet skattefritt, och ett överskott sparas. Sparandet växer med din egen avkastning och betalar avkastningsskatt enligt arbetsbokens egen regel, med statslåneräntan och den skattefria nivån på 300 000 kr. Chansen att leva till en viss ålder kommer ur modellens egen dödlighetstabell.`,
-        `Allt är i fasta priser och ingenting diskonteras: en krona vid 90 väger lika tungt som en vid 70. Fliken har egna indata och följer inte formuläret till vänster; "Hämta från Prognos" kopierar personen en gång. Skatteinställningar och löneprofil kommer från Avancerat.`,
-        `Det här ingår inte: lön efter att du slutat arbeta, delvis uttag (25, 50 eller 75 procent), efterlevandeskydd och arv.`,
-    ];
-    const en = [
-        `The whole pension side is the model's own: the income pension with its divisor, the premium pension, the guarantee pension, the income pension supplement, the occupational premiums and capital, and the tax on all of it with the higher basic allowance for older people. The model is run once per claim age.`,
-        `Stopping work before claiming has no setting in the workbook — the salary ends where the pension begins. Here it is done with an own salary path, zeroed from the age you stop working: pension rights stop accruing that year and the occupational premiums with them, but the pension still starts at the claim age. It is the same mechanism as Deltid in Advanced, at nought per cent and open ended.`,
-        `The bridge itself is what this tab adds: a yearly spending goal, whatever the pensions after tax do not cover is taken from the savings tax free, and a surplus is saved. The savings grow with your own return and pay yield tax by the workbook's own rule, with the government borrowing rate and the 300,000 kr tax-free level. The chance of living to an age comes from the model's own mortality table.`,
-        `Everything is in fixed prices and nothing is discounted: a krona at 90 counts as much as one at 70. The tab has its own inputs and does not follow the form on the left; "Use the Forecast values" copies the person across once. Tax settings and the wage profile come from Advanced.`,
-        `Not included: pay after you stop working, partial withdrawal (25, 50 or 75 per cent), survivor cover and inheritance.`,
-    ];
-    for (const text of l === "sv" ? sv : en) box.body.append(h("p", "pa-note", text));
+    const sv = l === "sv";
+    const riktalder = riktalderOf(b.input.born);
+
+    const section = (title: string, body: readonly string[], points: readonly string[] = []) => {
+      box.body.append(h("h3", "pa-subhead", title));
+      for (const text of body) box.body.append(h("p", "pa-note", text));
+      if (points.length > 0) {
+        const list = h("ul", "pa-points");
+        for (const text of points) list.append(h("li", undefined, text));
+        box.body.append(list);
+      }
+    };
+
+    section(
+      sv ? "Så fungerar räknaren" : "How the calculator works",
+      sv
+        ? [
+            `För varje år från det att du slutar arbeta jämförs två val: den allmänna pensionen från en tidig ålder med ett mindre belopp (A, ${b.early.claimAge} år) eller från en senare ålder med ett större (B, ${b.late.claimAge} år). Allt annat är lika — samma utgifter, samma sparande och samma tjänstepension, om du inte väljer en egen ålder för den.`,
+            `Att sluta arbeta före uttaget finns det ingen inställning för i arbetsboken: lönen upphör där pensionen börjar. Här görs det med en egen lönebana, nollställd från den ålder du slutar arbeta. Pensionsrätterna slutar tjänas in samma år och tjänstepensionens premier med dem, men pensionen börjar ändå först vid uttagsåldern.`,
+          ]
+        : [
+            `For every year from when you stop working it compares two choices: the public pension from an early age with a smaller amount (A, age ${b.early.claimAge}) or from a later age with a larger one (B, age ${b.late.claimAge}). Everything else is the same — the same spending, savings and occupational pension, unless you give it an age of its own.`,
+            `Stopping work before claiming has no setting in the workbook: the salary ends where the pension begins. Here it is done with an own salary path, zeroed from the age you stop working. Pension rights stop accruing that year and the occupational premiums with them, but the pension still starts at the claim age.`,
+          ],
+    );
+
+    section(
+      sv ? "Pengarna" : "The money",
+      [],
+      sv
+        ? [
+            "Pensionerna beskattas tillsammans. Det som fattas upp till utgifterna tas ur sparandet (ett ISK), skattefritt. Ett överskott sparas på samma konto.",
+            "Uttagen görs mitt på året: sparandet växer ett halvår före uttaget och ett halvår efter, med din egen avkastning.",
+            "Avkastningsskatten är arbetsbokens egen regel: statslåneräntan plus en procentenhet, lägst 1,25 procent, gånger 30 procent på ingående kapital över den skattefria nivån (300 000 kr från 2026).",
+            "Tjänstepensionen betalas från den ålder och under den tid du väljer, och beloppet är modellens eget — kapitalet, avkastningsskatten på det och delningstalet för livsvarig utbetalning ligger i modellen, inte här.",
+            "Tar sparandet slut nollas det inte: det som inte kan täckas räknas som ett minus i kapitalet, så två val som båda tar slut ändå går att skilja åt.",
+          ]
+        : [
+            "The pensions are taxed together. What is missing up to your spending is taken from the savings (an ISK), tax free. A surplus is saved on the same account.",
+            "Withdrawals are made mid-year: the savings grow for half a year before the withdrawal and half a year after, at your own return.",
+            "The yield tax is the workbook's own rule: the government borrowing rate plus one percentage point, at least 1.25 per cent, times 30 per cent of the opening capital above the tax-free level (300,000 kr from 2026).",
+            "The occupational pension is paid from the age and for the period you choose, and the amount is the model's own — the capital, the yield tax on it and the divisor for a lifelong payout are all in the model, not here.",
+            "If the savings run out they are not simply clipped at zero: what cannot be covered counts as a minus in the capital, so two choices that both run out can still be told apart.",
+          ],
+    );
+
+    section(
+      sv ? "Skatten" : "The tax",
+      sv
+        ? [
+            `Skatten är Typfallsmodellens egen: grundavdrag efter ålder — det förhöjda från riktåldern plus ett år, ${riktalder + 1} år för den här årskullen — kommunalskatt och begravningsavgift på den beskattningsbara inkomsten, statlig skatt över skiktgränsen och public service-avgift. Inget jobbskatteavdrag, eftersom ingen lön betalas efter att du slutat arbeta. Allt är i fasta priser.`,
+            "Det förhöjda grundavdraget beskattar samma pension lägre när du är äldre — vilket är en av anledningarna till att leva på skattefritt sparande de första åren och ta den skattepliktiga pensionen senare kan löna sig.",
+            "Tar du bort en del ur jämförelsen, eller matar in egna belopp, räknas skatten om med den skattesats modellen kom fram till för just det året. Med alla delar i och modellens egna belopp är bruttot, skatten och nettot modellens, på kronan.",
+          ]
+        : [
+            `The tax is Typfallsmodellen's own: the basic allowance by age — the higher one from the target retirement age plus one, ${riktalder + 1} for this cohort — municipal tax and burial fee on the taxable income, state tax above the threshold, and the public service fee. No earned income tax credit, since no salary is paid after you stop working. Everything is in fixed prices.`,
+            "The higher basic allowance taxes the same pension less once you are older — which is one reason living on tax-free savings in the first years and taking the taxable pension later can pay off.",
+            "If you leave a part out of the comparison, or type in your own amounts, the tax is reworked at the rate the model arrived at for that same year. With every part in and the model's own amounts, the gross, the tax and the net are the model's, to the krona.",
+          ],
+    );
+
+    section(
+      sv ? "Brytpunkt och avkastning på att vänta" : "Break-even and the return on waiting",
+      [],
+      sv
+        ? [
+            "Brytpunkt efter skatt: den första ålder då val B har lika mycket kapital kvar som val A, eller mer, med skatt och avkastning inräknad.",
+            "Före skatt, utan avkastning: den ålder då summan av den allmänna pensionen i val B hinner ikapp val A — så som brytpunkten oftast beskrivs.",
+            "Avkastning på att vänta: internräntan på skillnaden mellan valen — den pension du avstår medan du väntar mot den större pensionen sedan — om du lever till och med en viss ålder. Räknad efter skatt. Jämför den med avkastningen på ditt eget sparande: ligger den högre lönar det sig att vänta.",
+            "Vägt med livslängden: skillnaden i kapital vid varje ålder, vägd med chansen att dö just det året. Ett plus betyder att det lönar sig att vänta i genomsnitt.",
+          ]
+        : [
+            "Break-even after tax: the first age at which choice B has as much capital left as choice A, or more, with tax and returns counted.",
+            "Before tax, no returns: the age at which the sum of the public pension in choice B catches up with choice A — the way the break-even is most often described.",
+            "Return on waiting: the internal rate of return on the difference between the choices — the pension you give up while waiting against the larger pension later — if you live through a given age. After tax. Compare it with the return on your own savings: if it is higher, waiting pays off.",
+            "Weighted by life expectancy: the difference in capital at each age, weighted by the chance of dying in that year. A plus means waiting pays off on average.",
+          ],
+    );
+
+    section(
+      sv ? "Livslängden" : "Life expectancy",
+      [
+        sv
+          ? "Chansen att leva till en viss ålder kommer ur modellens egen dödlighetstabell — samma ettåriga dödsrisker per år, kön och ålder som delningstalen byggs av, inte en anpassad kurva. ”Alla” blandar kvinnors och mäns risker med andelen nyfödda pojkar, vilket är samma blandning de könsneutrala delningstalen görs av. Det är ett genomsnitt; din egen hälsa säger mer."
+          : "The chance of living to an age comes from the model's own mortality table — the same one-year death risks by year, sex and age the divisors are built from, not a fitted curve. “All” blends women's and men's risks by the share of newborns who are boys, which is the same blend the sex-neutral divisors are made of. It is an average; your own health says more.",
+      ],
+    );
+
+    section(
+      sv ? "Beloppen" : "The amounts",
+      sv
+        ? [
+            "Med ”Från Typfallsmodellen” räknas inkomstpension, premiepension, garantipension och inkomstpensionstillägg fram ur din lön med samma motor som Prognos: Pensionsmyndighetens Typfallsmodell, med historiska index, delningstal och arvsvinster. Väljer du ett avtal räknas tjänstepensionens kapital fram på samma sätt. Du väljer vilka delar som ska vara med i jämförelsen.",
+            `Garantipension och inkomstpensionstillägg betalas tidigast från riktåldern (${riktalder} år) och prövas mot inkomstpensionen, så de följer inte uttagsåldern på samma sätt som de övriga delarna.`,
+            "Med ”Mata in själv” används i stället de belopp du skriver in, per månad före skatt, från respektive uttagsålder. Beloppet är detsamma varje år i fasta priser. Allt annat — tjänstepension, skatt, sparande och livslängd — är fortfarande modellens.",
+          ]
+        : [
+            "With “Use Typfallsmodellen” the income pension, premium pension, guarantee pension and income pension supplement are worked out from your salary with the same engine as the Forecast: the Swedish Pensions Agency's Typfallsmodellen, with historical indices, divisors and inheritance gains. If you pick an agreement, the occupational pension capital is worked out the same way. You choose which parts are in the comparison.",
+            `The guarantee pension and the income pension supplement are paid from the target retirement age (${riktalder}) at the earliest and are tested against the income pension, so they do not follow the claim age the way the other parts do.`,
+            "With “Enter them” the amounts you type are used instead, per month before tax, from each claim age. The amount is the same every year in fixed prices. Everything else — the occupational pension, the tax, the savings and the lifespan — is still the model's.",
+          ],
+    );
+
+    section(
+      sv ? "Ingår inte" : "Not included",
+      [],
+      sv
+        ? [
+            "Bostadstillägg räknas av modellen, men det bygger på modellens egna belopp — matar du in egna följer det inte med dem.",
+            "Lön efter att du slutat arbeta, och nya pensionsrätter av den.",
+            "Delvis uttag (25, 50 eller 75 procent), och att starta, stoppa och starta om den allmänna pensionen.",
+            "Efterlevandeskydd och arv. En livsvarig pension lämnar ingenting att ärva.",
+          ]
+        : [
+            "The housing supplement is worked out by the model, but on the model's own amounts — if you type your own in, it does not follow them.",
+            "Pay after you stop working, and the pension rights it would earn.",
+            "Taking part of the pension (25, 50 or 75 per cent), and starting, stopping and restarting the public pension.",
+            "Survivor cover and inheritance. A lifelong pension leaves nothing to inherit.",
+          ],
+    );
+
+    section(
+      sv ? "Fliken själv" : "The tab itself",
+      [
+        sv
+          ? "Allt är i fasta priser och ingenting diskonteras: en krona vid 90 väger lika tungt som en vid 70. Fliken har egna indata och följer inte formuläret till vänster; ”Hämta från Prognos” kopierar personen en gång. Skatteinställningar och löneprofil kommer från Avancerat."
+          : "Everything is in fixed prices and nothing is discounted: a krona at 90 counts as much as one at 70. The tab has its own inputs and does not follow the form on the left; “Use the Forecast values” copies the person across once. Tax settings and the wage profile come from Advanced.",
+      ],
+    );
+
     return box.section;
   }
 
@@ -866,7 +1234,10 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     const l = currentLang;
     bridge = compute();
     results.replaceChildren();
-    if (!bridge) return;
+    if (!bridge) {
+      drawParts(undefined, l);
+      return;
+    }
     const b = bridge;
 
     // The hints that read off the person, not the form.
@@ -875,6 +1246,26 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     lateLabel(l);
     spendLabel(l);
     lifespanLabel(l);
+
+    // The form's own read-outs: what each choice pays, what waiting buys, and
+    // the parts the comparison counts.
+    if (input.source === "model") {
+      cardA.ownField.setValue(Math.round(b.early.firstPublicMonthly));
+      cardB.ownField.setValue(Math.round(b.late.firstPublicMonthly));
+    }
+    gainNote.textContent =
+      b.monthlyGain === undefined || b.monthlyGainPerYear === undefined
+        ? say(
+            l,
+            "Val A betalar ingenting att jämföra med.",
+            "Choice A pays nothing to compare against.",
+          )
+        : say(
+            l,
+            `B ger ${share(Math.abs(b.monthlyGain), l)} ${b.monthlyGain >= 0 ? "mer" : "mindre"} i månaden, ${share(Math.abs(b.monthlyGainPerYear), l)} per år av väntan.`,
+            `B pays ${share(Math.abs(b.monthlyGain), l)} ${b.monthlyGain >= 0 ? "more" : "less"} a month, ${share(Math.abs(b.monthlyGainPerYear), l)} per year of waiting.`,
+          );
+    drawParts(b, l);
 
     results.append(
       renderVerdict(b, l),

@@ -1814,6 +1814,31 @@ choices are `chart.ts`'s own diverging pair for retiring earlier and later (`--f
 pengarna kommer" are the agreement steps (`--fig-ag-*`). The four figures at the top are the
 forecast's own `.kpi-card`s, with each choice's line colour on its top rule.
 
+**What the comparison counts is read after the run, not by it.** Three of the tab's controls — which
+parts of the allmän pension are in the comparison (`parts`), whether the amounts are the model's or
+typed in (`source`, `ownEarly`, `ownLate`), and the lifespan — change only how `simulate` reads the
+rows the engine already produced, so none of them is in `bridgeRunsKey` and none of them re-runs
+`run()`. `compute()` keeps the two `ClaimRun`s and re-reads them, which is what makes ticking a box
+instant. The rule in `simulate` is one line: the model's own gross has the public pension it paid
+swapped for the one the comparison counts, and the result is taxed at the rate the model worked out
+for that year (`tax / brutto`). With every part in and the model's own amounts that is the identity
+— the gross, the tax and the net are the engine's to the krona, which a test pins — and it only
+becomes an approximation where the person has deliberately changed what is being compared. Taxing a
+smaller pension properly would need `taxes()`, which takes a whole `Run`, so the choice is between
+this rule and not offering the controls at all.
+
+Typing one's own amounts starts from the model's rather than from nought (`pickSource`), because the
+first thing anyone does with a forecast of their own is compare it with the model's — and two empty
+boxes would read as a page of zeroes until both were filled. Only the allmän pension is typed: the
+occupational pension, the tax, the benefits, the savings and the mortality stay the model's.
+
+The form carries the comparison itself rather than listing it as two more fields: `.bridge-choice`
+cards hold each choice's claim age and what it pays a month before tax the first whole year, with
+that choice's figure colour on the top rule, and the line under them says what waiting buys both as
+a share and as a rate per year waited (`monthlyGain`, `monthlyGainPerYear`). Under that, a four-row
+table of the parts with each one's amount in both choices. "Så räknas det" is sectioned
+(`.pa-subhead`) rather than a column of notes, and every number in it is read off the run.
+
 ### Uttagsstrategi
 
 The eighth entry of the main menu, after "Hur mycket får jag?", on request: *how* to take the pension -- in which
