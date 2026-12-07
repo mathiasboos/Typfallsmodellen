@@ -172,6 +172,10 @@ export interface BridgeInput {
   readonly ownEarly: number;
   /** The same for choice B. */
   readonly ownLate: number;
+  /** Where the occupational pension's amount comes from: the model, or typed in. */
+  readonly occSource: BridgeSource;
+  /** Own mode: what the occupational pension pays a month before tax, over the period chosen. */
+  readonly ownOcc: number;
   readonly scheme: SchemeId;
   readonly married: boolean;
   readonly sex: SexId;
@@ -198,6 +202,8 @@ export function defaultBridgeInput(): BridgeInput {
     parts: ALL_PARTS,
     ownEarly: 0,
     ownLate: 0,
+    occSource: "model",
+    ownOcc: 0,
     scheme: Scheme.Itp1 as SchemeId,
     married: base.married,
     sex: SEX.both,
@@ -238,6 +244,7 @@ export function normaliseBridge(input: BridgeInput): BridgeInput {
     monthlySalary: clamp(input.monthlySalary, BOUNDS.monthlySalary),
     ownEarly: clamp(input.ownEarly, BOUNDS.ownMonthly),
     ownLate: clamp(input.ownLate, BOUNDS.ownMonthly),
+    ownOcc: clamp(input.ownOcc, BOUNDS.ownMonthly),
     // Nothing in the comparison is no comparison, so an empty set reads as the
     // whole pension rather than a flat zero either choice would tie on.
     parts: PART_KEYS.some((k) => input.parts[k]) ? input.parts : ALL_PARTS,
@@ -365,9 +372,23 @@ export interface BridgeChoice {
   readonly firstPublicMonthly: number;
   /** The same, split by part -- every part, whether or not it is in the comparison. */
   readonly firstParts: Readonly<Record<PartKey, number>>;
+  /** What the occupational pension pays a month before tax, its first whole year. */
+  readonly firstOccMonthly: number;
 }
 
 const partsOf = (row: MvaluesRow) => row.ip + row.tp + row.pp + row.garp + row.ptillagg;
+
+/**
+ * The years the occupational pension is paid, for a choice.
+ *
+ * The same two settings the model is given (`tjpPar` and `tempTjpUttag`), read
+ * here rather than off the rows, because a typed amount has no rows to read.
+ * `LIFELONG` runs to the end.
+ */
+export function occWindow(input: BridgeInput, claimAge: number): { from: number; to: number } {
+  const from = input.occFrom === OCC_FOLLOWS_CLAIM ? claimAge : input.occFrom;
+  return { from, to: input.occYears === LIFELONG ? LAST_AGE : from + input.occYears - 1 };
+}
 
 /** The parts of a year's allmän pension the comparison counts. */
 const selectedParts = (row: MvaluesRow, parts: BridgeParts): number => {
@@ -398,6 +419,7 @@ export function simulate(
 ): BridgeChoice {
   const rows: BridgeYear[] = [];
   const byAge = new Map(claim.rows.map((r) => [r.age, r] as const));
+  const occ = occWindow(input, claim.claimAge);
   const growth = 1 + input.realReturn;
   const half = Math.sqrt(growth);
   let pot = input.savings;
@@ -416,11 +438,13 @@ export function simulate(
     const paid = row ? partsOf(row) : 0;
     const publicPension =
       input.source === "own" ? (age >= claim.claimAge ? ownYearly : 0) : row ? selectedParts(row, input.parts) : 0;
-    const occupational = row?.tjp ?? 0;
+    const modelOcc = row?.tjp ?? 0;
+    const occupational =
+      input.occSource === "own" ? (age >= occ.from && age <= occ.to ? input.ownOcc * 12 : 0) : modelOcc;
     const benefits = row?.bidrag ?? 0;
     const modelGross = row?.brutto ?? 0;
     const modelTax = Math.max(0, modelGross - (row?.netto ?? 0));
-    const gross = Math.max(0, modelGross - paid + publicPension);
+    const gross = Math.max(0, modelGross - paid - modelOcc + publicPension + occupational);
     const tax = modelGross > 0 ? (modelTax / modelGross) * gross : 0;
     const net = gross - tax + benefits;
 
@@ -465,6 +489,16 @@ export function simulate(
   const settledRow = byAge.get(settled?.age ?? claim.claimAge + 1);
   const empty = { ip: 0, pp: 0, garp: 0, ptillagg: 0 } as const;
   const firstParts = settledRow ? partAmounts(settledRow) : empty;
+  // The occupational pension has a start of its own, and its first year can be
+  // a part year in the model, so the figure quoted is the year after it starts
+  // where there is one.
+  const firstOccAge = claim.rows.find((r) => r.tjp > 0)?.age;
+  const firstOcc =
+    firstOccAge === undefined
+      ? 0
+      : (byAge.get(firstOccAge + 1)?.tjp ?? 0) > 0
+        ? (byAge.get(firstOccAge + 1)?.tjp ?? 0)
+        : (byAge.get(firstOccAge)?.tjp ?? 0);
   return {
     claimAge: claim.claimAge,
     rows,
@@ -472,6 +506,7 @@ export function simulate(
     settledMonthly: (settled?.net ?? 0) / 12,
     firstPublicMonthly: (settled?.publicPension ?? 0) / 12,
     firstParts: Object.fromEntries(PART_KEYS.map((k) => [k, firstParts[k] / 12])) as Record<PartKey, number>,
+    firstOccMonthly: (input.occSource === "own" ? input.ownOcc * 12 : firstOcc) / 12,
   };
 }
 
@@ -640,6 +675,8 @@ export function bridgeRunsKey(input: BridgeInput): string {
     parts: _p,
     ownEarly: _oa,
     ownLate: _ob,
+    occSource: _os,
+    ownOcc: _oo,
     ...rest
   } = input;
   return JSON.stringify(rest);

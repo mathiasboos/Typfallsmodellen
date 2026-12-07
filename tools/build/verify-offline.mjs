@@ -4418,6 +4418,87 @@ if (!/90/.test(brLifeHint) || !/%/.test(brLifeHint)) problems.push(`the lifespan
 await tab.locator('[data-action="bridge-lifespan"] button[data-lifespan="0"]').click();
 await tab.waitForTimeout(350);
 
+// The occupational pension takes an amount of its own, over the period and
+// from the age already chosen for it, without touching the allmän pension.
+const brOccButtons = await tab.locator('[data-action="bridge-occ-source"] button').count();
+const brOccModel = await brYear(75);
+await tab.locator('[data-action="bridge-occ-source"] button[data-source="own"]').click();
+await tab.waitForTimeout(350);
+const brOccPrefill = Number(await tab.locator('[data-setting="bridgeOwnOcc"]').inputValue());
+const brOccBox = tab.locator('[data-setting="bridgeOwnOcc"]');
+await brOccBox.fill("9000");
+await brOccBox.dispatchEvent("change");
+await tab.waitForTimeout(350);
+const brOccTyped = await brYear(75);
+console.log(
+  `bridge tjp own  : ${brOccButtons} buttons, opens on ${brOccPrefill}, 9 000 a month pays ${brOccTyped?.occupational} (model ${brOccModel?.occupational}), allmän ${brOccTyped?.publicPension}`,
+);
+if (brOccButtons !== 2) problems.push(`the occupational amount offers ${brOccButtons} choices, expected 2`);
+if (!(brOccPrefill > 0)) problems.push(`the occupational amount opened on ${brOccPrefill}, expected the model's own`);
+if (!brOccTyped || Math.abs(brOccTyped.occupational - 108_000) > 1) {
+  problems.push(`typing 9 000 a month paid ${brOccTyped?.occupational} a year, expected 108 000`);
+}
+if (brOccTyped?.publicPension !== brOccModel?.publicPension) {
+  problems.push(`the typed occupational pension moved the allmän pension to ${brOccTyped?.publicPension}`);
+}
+await tab.locator('[data-action="bridge-occ-source"] button[data-source="model"]').click();
+await tab.waitForTimeout(350);
+if ((await brYear(75))?.occupational !== brOccModel?.occupational) {
+  problems.push("going back to the model kept the typed occupational pension");
+}
+
+// The figures' own marks ("Lever till", "Jämnt ut") sit inside the drawing:
+// hung off the plot's top edge they are cut by the viewBox, and a label that
+// is half there reads as a bug rather than as a mark.
+const brMarkBox = await tab.locator('[data-role="bridge-chart"] svg').evaluate((svg) => {
+  const [, minY] = svg.getAttribute("viewBox").split(/\s+/).map(Number);
+  return {
+    minY,
+    marks: [...svg.querySelectorAll("text")]
+      .filter((t) => t.style.fontWeight === "600")
+      .map((t) => {
+        const b = t.getBBox();
+        return { text: t.textContent, top: Math.round(b.y), bottom: Math.round(b.y + b.height) };
+      }),
+  };
+});
+const brMarks = brMarkBox.marks;
+console.log(
+  `bridge marks    : viewBox from ${brMarkBox.minY}, ${brMarks.map((m) => `"${m.text}" ${m.top}..${m.bottom}`).join(", ") || "(none)"}`,
+);
+if (brMarks.length === 0) problems.push("the bridge chart drew no marks");
+const brCut = brMarks.filter((m) => m.top < brMarkBox.minY);
+if (brCut.length > 0) problems.push(`a mark is cut off the top of the viewBox: ${JSON.stringify(brCut)}`);
+
+// The hover's own rows (the tax, what was saved, the pot) carry no swatch, so
+// they need the empty cell: without it the caption lands in the 18px swatch
+// column and runs over its own amount.
+const brSourcesSvg = tab.locator('[data-role="bridge-sources"] svg');
+await brSourcesSvg.scrollIntoViewIfNeeded();
+await tab.waitForTimeout(150);
+const brPlot = await brSourcesSvg.boundingBox();
+await tab.mouse.move(brPlot.x + brPlot.width * 0.7, brPlot.y + brPlot.height * 0.5);
+await tab.waitForTimeout(250);
+const brTip = await tab.locator('[data-role="bridge-sources"] .tooltip').evaluate((tip) => {
+  const rows = [...tip.querySelectorAll(".tooltip-total")].map((row) => {
+    const cells = [...row.children];
+    const name = cells[cells.length - 2].getBoundingClientRect();
+    const value = cells[cells.length - 1].getBoundingClientRect();
+    return { cells: cells.length, text: row.textContent.replace(/\s+/g, " ").trim(), clear: name.right <= value.left + 0.5 };
+  });
+  const box = tip.getBoundingClientRect();
+  const figure = tip.parentElement.getBoundingClientRect();
+  return { rows, inside: box.left >= figure.left - 0.5 && box.right <= figure.right + 0.5 };
+});
+console.log(`bridge hover    : ${brTip.rows.map((r) => `"${r.text}" ${r.cells} cells`).join(", ")}, inside ${brTip.inside}`);
+if (brTip.rows.length === 0) problems.push("the sources hover showed none of its own rows");
+if (brTip.rows.some((r) => r.cells !== 3 || !r.clear)) {
+  problems.push(`a hover row runs over its own amount: ${JSON.stringify(brTip.rows)}`);
+}
+if (!brTip.inside) problems.push("the hover box hangs outside the figure");
+await tab.mouse.move(5, 5);
+await tab.waitForTimeout(150);
+
 // "Så räknas det" is sectioned now, not one column of notes.
 const brHeads = await tab.locator(".pa-results .panel").last().locator(".pa-subhead").count();
 console.log(`bridge note     : ${brHeads} sections`);

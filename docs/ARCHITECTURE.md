@@ -1829,8 +1829,12 @@ this rule and not offering the controls at all.
 
 Typing one's own amounts starts from the model's rather than from nought (`pickSource`), because the
 first thing anyone does with a forecast of their own is compare it with the model's — and two empty
-boxes would read as a page of zeroes until both were filled. Only the allmän pension is typed: the
-occupational pension, the tax, the benefits, the savings and the mortality stay the model's.
+boxes would read as a page of zeroes until both were filled. The occupational pension has a switch
+of its own (`occSource`, `ownOcc`), because the person with an Alecta statement in hand knows what
+*that* pension pays and not what their inkomstpension will be, and the other way round; what is
+typed there is paid over the window `occWindow` reads off `occFrom`/`occYears`, the same two
+settings the model is given. The tax, the benefits, the savings and the mortality stay the model's
+either way.
 
 The form carries the comparison itself rather than listing it as two more fields: `.bridge-choice`
 cards hold each choice's claim age and what it pays a month before tax the first whole year, with

@@ -380,6 +380,53 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
   relabels.push(occYearsSelect.relabel);
   field(occYearsSelect.element, (l) => ({ label: say(l, "Utbetalningstid", "Payout period") }), "field field-wide");
 
+  /**
+   * The occupational pension's amount, the model's or one's own.
+   *
+   * Its own switch rather than the allmän pension's: a person who has their
+   * annual statement from Alecta knows what that pension pays but not what
+   * their inkomstpension will be, and the other way round. The age it starts
+   * and the period it is paid over stay the settings above -- what is typed
+   * here is the amount per month inside that window.
+   */
+  const occSourceBox = h("div", "panel-toggle pa-toggle");
+  occSourceBox.dataset.action = "bridge-occ-source";
+  const occSourceButtons = SOURCE_TEXT.map((choice) => {
+    const button = h("button", "panel-btn");
+    button.type = "button";
+    button.dataset.source = choice.key;
+    button.addEventListener("click", () => pickOccSource(choice.key));
+    occSourceBox.append(button);
+    return { ...choice, button };
+  });
+  const nameOccSources = (l: Lang) => {
+    for (const one of occSourceButtons) one.button.textContent = one.text(l);
+  };
+  relabels.push(nameOccSources);
+  nameOccSources(lang);
+  grid.append(pick(occSourceBox, (l) => say(l, "Tjänstepensionens belopp", "The occupational pension's amount")));
+
+  function pickOccSource(occSource: BridgeSource): void {
+    if (occSource === "own" && input.occSource === "model" && bridge) {
+      set({ occSource, ownOcc: Math.round(bridge.late.firstOccMonthly) });
+      return;
+    }
+    set({ occSource });
+  }
+
+  const ownOccField = number(input.ownOcc, BOUNDS.ownMonthly, (ownOcc) => set({ ownOcc }));
+  ownOccField.element.dataset.setting = "bridgeOwnOcc";
+  const ownOccLabel = field(ownOccField.element, (l) => ({
+    label: say(l, "Tjänstepension per månad, före skatt", "Occupational pension per month, before tax"),
+    hint: ownOccHint(l),
+  }));
+
+  /** What the figure in the box is: the model's first whole year, or your own. */
+  function ownOccHint(l: Lang): string {
+    if (input.occSource === "own") return say(l, "under utbetalningstiden ovan", "over the payout period above");
+    return say(l, "modellens egen, första hela året", "the model's own, the first whole year");
+  }
+
   group("Pengar", "Money");
   const savingsField = number(input.savings, BOUNDS.savings, (savings) => set({ savings }));
   savingsField.element.dataset.setting = "bridgeSavings";
@@ -510,6 +557,9 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
     );
     if (input.occFrom !== OCC_FOLLOWS_CLAIM) occFromField.setValue(input.occFrom);
     occYearsSelect.element.value = String(input.occYears);
+    for (const one of occSourceButtons) one.button.classList.toggle("active", one.key === input.occSource);
+    ownOccField.element.readOnly = input.occSource === "model";
+    if (input.occSource === "own") ownOccField.setValue(input.ownOcc);
     savingsField.setValue(input.savings);
     spendField.setValue(input.spend);
     lifespanField.setValue(input.lifespan);
@@ -1129,14 +1179,14 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
             "Pensionerna beskattas tillsammans. Det som fattas upp till utgifterna tas ur sparandet (ett ISK), skattefritt. Ett överskott sparas på samma konto.",
             "Uttagen görs mitt på året: sparandet växer ett halvår före uttaget och ett halvår efter, med din egen avkastning.",
             "Avkastningsskatten är arbetsbokens egen regel: statslåneräntan plus en procentenhet, lägst 1,25 procent, gånger 30 procent på ingående kapital över den skattefria nivån (300 000 kr från 2026).",
-            "Tjänstepensionen betalas från den ålder och under den tid du väljer, och beloppet är modellens eget — kapitalet, avkastningsskatten på det och delningstalet för livsvarig utbetalning ligger i modellen, inte här.",
+            "Tjänstepensionen betalas från den ålder och under den tid du väljer. Beloppet är modellens eget — kapitalet, avkastningsskatten på det och delningstalet för livsvarig utbetalning ligger i modellen, inte här — eller det du själv matar in, om du har ett besked att utgå från.",
             "Tar sparandet slut nollas det inte: det som inte kan täckas räknas som ett minus i kapitalet, så två val som båda tar slut ändå går att skilja åt.",
           ]
         : [
             "The pensions are taxed together. What is missing up to your spending is taken from the savings (an ISK), tax free. A surplus is saved on the same account.",
             "Withdrawals are made mid-year: the savings grow for half a year before the withdrawal and half a year after, at your own return.",
             "The yield tax is the workbook's own rule: the government borrowing rate plus one percentage point, at least 1.25 per cent, times 30 per cent of the opening capital above the tax-free level (300,000 kr from 2026).",
-            "The occupational pension is paid from the age and for the period you choose, and the amount is the model's own — the capital, the yield tax on it and the divisor for a lifelong payout are all in the model, not here.",
+            "The occupational pension is paid from the age and for the period you choose. The amount is the model's own — the capital, the yield tax on it and the divisor for a lifelong payout are all in the model, not here — or the one you type in, if you have a statement to go by.",
             "If the savings run out they are not simply clipped at zero: what cannot be covered counts as a minus in the capital, so two choices that both run out can still be told apart.",
           ],
     );
@@ -1189,12 +1239,12 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
         ? [
             "Med ”Från Typfallsmodellen” räknas inkomstpension, premiepension, garantipension och inkomstpensionstillägg fram ur din lön med samma motor som Prognos: Pensionsmyndighetens Typfallsmodell, med historiska index, delningstal och arvsvinster. Väljer du ett avtal räknas tjänstepensionens kapital fram på samma sätt. Du väljer vilka delar som ska vara med i jämförelsen.",
             `Garantipension och inkomstpensionstillägg betalas tidigast från riktåldern (${riktalder} år) och prövas mot inkomstpensionen, så de följer inte uttagsåldern på samma sätt som de övriga delarna.`,
-            "Med ”Mata in själv” används i stället de belopp du skriver in, per månad före skatt, från respektive uttagsålder. Beloppet är detsamma varje år i fasta priser. Allt annat — tjänstepension, skatt, sparande och livslängd — är fortfarande modellens.",
+            "Med ”Mata in själv” används i stället de belopp du skriver in, per månad före skatt, från respektive uttagsålder. Beloppet är detsamma varje år i fasta priser. Tjänstepensionen har en egen sådan växling: det du matar in där betalas ut under den tid och från den ålder du valt ovan. Allt annat — skatten, sparandet och livslängden — är fortfarande modellens.",
           ]
         : [
             "With “Use Typfallsmodellen” the income pension, premium pension, guarantee pension and income pension supplement are worked out from your salary with the same engine as the Forecast: the Swedish Pensions Agency's Typfallsmodellen, with historical indices, divisors and inheritance gains. If you pick an agreement, the occupational pension capital is worked out the same way. You choose which parts are in the comparison.",
             `The guarantee pension and the income pension supplement are paid from the target retirement age (${riktalder}) at the earliest and are tested against the income pension, so they do not follow the claim age the way the other parts do.`,
-            "With “Enter them” the amounts you type are used instead, per month before tax, from each claim age. The amount is the same every year in fixed prices. Everything else — the occupational pension, the tax, the savings and the lifespan — is still the model's.",
+            "With “Enter them” the amounts you type are used instead, per month before tax, from each claim age. The amount is the same every year in fixed prices. The occupational pension has a switch of its own: what you type there is paid over the period and from the age chosen above. Everything else — the tax, the savings and the lifespan — is still the model's.",
           ],
     );
 
@@ -1253,6 +1303,8 @@ export function createPensionBridgePanel(lang: Lang, fromForecast: () => Typfall
       cardA.ownField.setValue(Math.round(b.early.firstPublicMonthly));
       cardB.ownField.setValue(Math.round(b.late.firstPublicMonthly));
     }
+    if (input.occSource === "model") ownOccField.setValue(Math.round(b.late.firstOccMonthly));
+    ownOccLabel(l);
     gainNote.textContent =
       b.monthlyGain === undefined || b.monthlyGainPerYear === undefined
         ? say(

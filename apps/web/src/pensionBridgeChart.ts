@@ -21,6 +21,9 @@ import { HEIGHT, PLOT, WIDTH, el, label, newSvg } from "./chart.js";
 import type { Lang } from "./i18n.js";
 import { niceTicks } from "./pensionAgeChart.js";
 
+/** Room above the plot for a second row of mark labels (see `renderBridgeFigure`). */
+const MARK_HEADROOM = 8;
+
 /** A choice's own colour: earlier is warm, later is cool, as in "När ta ut pensionen?". */
 export const EARLY_COLOUR = "--fig-pa-m2";
 export const LATE_COLOUR = "--fig-pa-p2";
@@ -100,6 +103,11 @@ export function bridgeLegend(series: readonly BridgeSeries[]): HTMLElement {
 export function renderBridgeFigure(spec: BridgeFigureSpec): { svg: SVGSVGElement; attachHover: (figure: HTMLElement) => void } {
   const { ages } = spec;
   const svg = newSvg(spec.title);
+  // A little headroom above the plot, for the two stacked mark labels: an 11px
+  // label's ascender reaches ten pixels above its baseline, and `PLOT.top` is
+  // 26, so the upper of two leans over the top edge of the default viewBox.
+  // Extending the box upward is local to this renderer and moves nothing else.
+  svg.setAttribute("viewBox", `0 ${-MARK_HEADROOM} ${WIDTH} ${HEIGHT + MARK_HEADROOM}`);
   const lines = spec.lines ?? [];
   const bars = spec.bars ?? [];
   const axisFormat = spec.axisFormat ?? spec.format;
@@ -204,6 +212,14 @@ export function renderBridgeFigure(spec: BridgeFigureSpec): { svg: SVGSVGElement
   }
 
   // The marks last, so a rule reads over the bars rather than under them.
+  //
+  // Two marks close together get one line each rather than one on top of the
+  // other, and both baselines are inside the figure: an 11px label hung off
+  // `PLOT.top` has its ascender above the viewBox and is cut, which is what
+  // the lifted one used to be. Both rules start under the lower label, so
+  // neither is drawn through the other's text.
+  const LABEL_LOW = PLOT.top - 4;
+  const LABEL_HIGH = LABEL_LOW - 13;
   let previous: number | undefined;
   let lifted = false;
   for (const mark of [...(spec.marks ?? [])].sort((a, b) => a.age - b.age)) {
@@ -211,12 +227,20 @@ export function renderBridgeFigure(spec: BridgeFigureSpec): { svg: SVGSVGElement
     if (i < 0) continue;
     lifted = previous !== undefined && Math.abs(x(i) - previous) < 120 ? !lifted : false;
     previous = x(i);
-    const top = PLOT.top - (lifted ? 16 : 2);
+    const baseline = lifted ? LABEL_HIGH : LABEL_LOW;
     svg.append(
-      el("line", { x1: x(i), x2: x(i), y1: top, y2: PLOT.bottom, stroke: `var(${mark.colour})`, "stroke-width": 1.25, "stroke-dasharray": "2 3" }),
+      el("line", {
+        x1: x(i),
+        x2: x(i),
+        y1: LABEL_LOW + 3,
+        y2: PLOT.bottom,
+        stroke: `var(${mark.colour})`,
+        "stroke-width": 1.25,
+        "stroke-dasharray": "2 3",
+      }),
     );
     const atEnd = x(i) > WIDTH - 120;
-    const text = label(mark.text, x(i) + (atEnd ? -5 : 5), top - 4, "tick");
+    const text = label(mark.text, x(i) + (atEnd ? -5 : 5), baseline, "tick");
     text.style.textAnchor = atEnd ? "end" : "start";
     text.style.fill = `var(${mark.colour})`;
     text.style.fontWeight = "600";
@@ -266,6 +290,10 @@ export function renderBridgeFigure(spec: BridgeFigureSpec): { svg: SVGSVGElement
       for (const [name, value] of spec.extra?.(index) ?? []) {
         const row = document.createElement("div");
         row.className = "tooltip-row tooltip-total";
+        // `.tooltip-row` is a three-column grid (swatch, name, value), so a
+        // row with no swatch still needs the cell: without it the caption
+        // sits in the 18px column and runs over its own amount.
+        row.append(document.createElement("span"));
         const caption = document.createElement("span");
         caption.textContent = name;
         const amount = document.createElement("span");
@@ -275,8 +303,12 @@ export function renderBridgeFigure(spec: BridgeFigureSpec): { svg: SVGSVGElement
         tip.append(row);
       }
       tip.hidden = false;
-      const left = (x(index) / WIDTH) * box.width;
-      tip.style.left = `${Math.min(Math.max(left, 8), box.width - 8)}px`;
+      // Centred on the crosshair, but never hanging off either edge: the box
+      // is translated by half its own width, so that half is the margin.
+      const figureBox = figure.getBoundingClientRect();
+      const half = tip.getBoundingClientRect().width / 2 + 4;
+      const left = box.left - figureBox.left + (x(index) / WIDTH) * box.width;
+      tip.style.left = `${Math.min(Math.max(left, half), Math.max(figureBox.width - half, half))}px`;
     });
     svg.addEventListener("pointerleave", () => {
       crosshair.style.display = "none";
